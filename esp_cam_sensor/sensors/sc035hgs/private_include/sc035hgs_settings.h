@@ -24,6 +24,7 @@ extern "C" {
 
 #include "sc035hgs_mipi_2lane_24Minput_640x480_raw8_linear_100fps.h"
 
+#include "sc035hgs_mipi_2lane_27Minput_640x480_raw12_linear_120fps.h"
 
 #ifdef __cplusplus
 }

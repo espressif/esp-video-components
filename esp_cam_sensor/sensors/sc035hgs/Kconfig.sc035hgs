@@ -45,6 +45,13 @@ if CAMERA_SC035HGS
             help
                 RAW10 format at 640x480 resolution (VGA) with 120fps framerate.
                 Requires MIPI CSI-2 1-lane interface with 24MHz input clock.
+
+        config CAMERA_SC035HGS_MIPI_RAW12_640X480_120FPS
+            bool "MIPI 2-lane, 27M input, 640x480 120fps, RAW12"
+            default n
+            help
+                RAW12 format at 640x480 resolution (VGA) with 120fps framerate.
+                Requires MIPI CSI-2 2-lane interface with 27MHz input clock.
     endmenu
 
     choice CAMERA_SC035HGS_MIPI_DEFAULT_FMT
@@ -72,6 +79,10 @@ if CAMERA_SC035HGS
         config CAMERA_SC035HGS_MIPI_DEFAULT_FMT_RAW10_640X480_120FPS
             bool "MIPI 1-lane, 24M input, 640x480 120fps, RAW10"
             depends on CAMERA_SC035HGS_MIPI_RAW10_640X480_120FPS
+
+        config CAMERA_SC035HGS_MIPI_DEFAULT_FMT_RAW12_640X480_120FPS
+            bool "MIPI 2-lane, 27M input, 640x480 120fps, RAW12"
+            depends on CAMERA_SC035HGS_MIPI_RAW12_640X480_120FPS
     endchoice # CAMERA_SC035HGS_MIPI_DEFAULT_FMT
 
     config CAMERA_SC035HGS_MIPI_IF_FORMAT_INDEX_DEFAULT
@@ -81,6 +92,7 @@ if CAMERA_SC035HGS
         default 1 if CAMERA_SC035HGS_MIPI_DEFAULT_FMT_RAW10_640X480_120FPS
         default 2 if CAMERA_SC035HGS_MIPI_DEFAULT_FMT_RAW8_640X480_50FPS
         default 3 if CAMERA_SC035HGS_MIPI_DEFAULT_FMT_RAW8_640X480_100FPS
+        default 4 if CAMERA_SC035HGS_MIPI_DEFAULT_FMT_RAW12_640X480_120FPS
         help
             Sets the default configuration for the MIPI CSI interface.
             Use query_support_formats() API to get more format options.
