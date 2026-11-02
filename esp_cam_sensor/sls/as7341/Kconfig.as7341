@@ -1,0 +1,39 @@
+menuconfig CAM_SLS_AS7341
+    bool "AS7341"
+    default n
+    depends on ("$(IDF_VERSION)" >= "5.5.5")
+    select CAMERA_SLS_DEVICE_USED
+    select FREERTOS_USE_TIMERS
+    help
+        Enable support for the ams OSRAM AS7341 11-channel multi-spectral sensor.
+        Requires ESP-IDF >= 5.5.5 and FreeRTOS software timers (CONFIG_FREERTOS_USE_TIMERS).
+        Provides 8 VIS (F1–F8) + Clear + NIR spectrum and on-chip 50/60 Hz flicker.
+        Full spectrum needs two SMUX integration cycles (6 ADCs); flicker uses ADC5.
+
+if CAM_SLS_AS7341
+    config AS7341_DEFAULT_SAMPLE_RATE_TICKS
+        int "Default sampling period (FreeRTOS ticks)"
+        range 1 10000
+        default 1000
+        help
+            Default background sampling interval in FreeRTOS ticks.
+            One combined sample = 2 spectral integrations + flicker status;
+            keep this larger than ~2x integration time plus margin.
+
+    choice AS7341_DEFAULT_FORMAT
+        prompt "Default power-on working format"
+        default AS7341_COMBINED_10CH_FORMAT
+        help
+            Select the AS7341 working format loaded at detect/power-on.
+            Combined format runs spectrum (2× SMUX) then on-chip 50/60 Hz
+            flicker in one sample cycle. After detect, query channel_count
+            and caps via ESP_CAM_SLS_IOCTL_GET_INFO. Spectrum samples include
+            ADC counts and gain/tint-normalized basic values.
+
+        config AS7341_COMBINED_10CH_FORMAT
+            bool "Combined 10-channel (spectrum + 50/60 Hz)"
+            help
+                F1–F8 + Clear + NIR (10 named channels) + flicker.
+                Two spectral SMUX integrations per sample, then FDEN status.
+    endchoice
+endif

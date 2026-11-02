@@ -412,6 +412,21 @@ menu "Espressif Camera Sensors Configurations"
                 Internal configuration flag indicating whether any camera ALS(Ambient light sensor) driver is enabled.
     endmenu
 
+    menu "Camera Spectral Light Sensor Control Configuration"
+        # SLS is SCCB/I2C only; usable on SoCs without ISP.
+        # Requires ESP-IDF >= 5.5.5 (software timers + xTimerPendFunctionCall).
+        depends on ("$(IDF_VERSION)" >= "5.5.5")
+
+        rsource "sls/tcs3448/Kconfig.tcs3448"
+        rsource "sls/as7341/Kconfig.as7341"
+
+        config CAMERA_SLS_DEVICE_USED
+            bool
+            default n
+            help
+                Internal configuration flag indicating whether any camera SLS(Spectral light sensor) driver is enabled.
+    endmenu
+
     menu "Camera LED Control Configuration"
         depends on SOC_ISP_SUPPORTED
         

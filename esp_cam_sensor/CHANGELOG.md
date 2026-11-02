@@ -9,6 +9,7 @@
 - Removed the duplicate ADN module from the SC202CS default IPA JSON
 - Added color format conversion support to the ESP32-S3 DVP driver
 - Added support for MAT130A DVP YUV sensor driver.
+- Added SLS (Spectral Light Sensor) framework with AS7341 and TCS3448 drivers for spectral and on-chip 50/60 Hz flicker sampling, plus gain and integration-time control.
 
 ## 2.7.0
 

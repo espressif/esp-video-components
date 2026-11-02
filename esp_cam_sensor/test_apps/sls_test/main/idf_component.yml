@@ -1,0 +1,6 @@
+dependencies:
+  # Matches Kconfig DUT (TCS3448/AS7341) and esp_cam_sensor SLS FreeRTOS timer requirement.
+  idf: ">=5.5.5"
+  esp_cam_sensor:
+    version: ">=0.2.0"
+    override_path: "../../../"
