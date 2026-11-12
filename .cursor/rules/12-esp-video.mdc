@@ -1,0 +1,11 @@
+---
+description: Rules for esp_video core, V4L2 ioctl handling, and buffer management.
+globs: "**/esp_video/**/*.c, **/esp_video/**/*.h"
+alwaysApply: false
+---
+
+# ESP-Video Core & V4L2 Rules
+
+- **V4L2 Compatibility**: Maintain strict adherence to standard Linux V4L2 semantics for `VIDIOC_REQBUFS`, `VIDIOC_QBUF`, `VIDIOC_DQBUF`, `VIDIOC_STREAMON`, and `VIDIOC_STREAMOFF`.
+- **Zero-Copy Pipeline**: Ensure buffer pointers (`esp_video_buffer_element_t`) are passed by reference across CSI, ISP, and H.264/JPEG encoder nodes without unnecessary `memcpy`.
+- **State Machine**: Validate device states (e.g., `INIT` -> `OPEN` -> `STREAMING`) before executing `ioctl` commands. Internal video/ioctl paths must return `esp_err_t` codes such as `ESP_ERR_INVALID_ARG` or `ESP_ERR_INVALID_STATE` (e.g., repeat `STREAMON` → `ESP_ERR_INVALID_STATE` in `esp_video_start_capture()`). Do **not** return `-EINVAL` / `-EBUSY` from those internals — `esp_video_vfs.c` maps via `esp_err_to_errno()` (`ESP_ERR_INVALID_ARG`/`ESP_ERR_INVALID_SIZE` → `errno=EINVAL`, `ESP_ERR_INVALID_STATE` → `errno=EBUSY`) and the VFS `ioctl`/`open`/`close` wrappers return `-1` to the application. Unmapped codes fall through to `errno=EPERM`.

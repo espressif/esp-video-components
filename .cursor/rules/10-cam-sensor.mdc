@@ -1,0 +1,12 @@
+---
+description: Rules for developing and maintaining camera sensor drivers in esp_cam_sensor.
+globs: "**/esp_cam_sensor/**/*.c, **/esp_cam_sensor/**/*.h"
+alwaysApply: false
+---
+
+# Camera Sensor Driver Guidelines (`esp_cam_sensor`)
+
+- **Driver Structure**: Implement standard `esp_cam_sensor_ops_t` callbacks (`set_format`, `get_format`, `set_para_value`, `get_para_value`, `priv_ioctl`, `del`). Handle stream control in `.priv_ioctl` via `ESP_CAM_SENSOR_IOC_S_STREAM` (non-zero to start, `0` to stop; see OV5647 / SC2336).
+- **Register Tables**: Define initialization register sequences as `static const` arrays of `{reg, val}` pairs to place them in Flash (`.rodata`) rather than DRAM.
+- **I2C/SCCB Communication**: Always check return codes of `esp_sccb_transmit_reg_*` calls. Add brief `vTaskDelay` or `esp_rom_delay_us` after soft-reset registers as required by the sensor datasheet.
+- **Auto-Detection**: Ensure `detect()` accurately reads the sensor Chip ID registers and populates `esp_cam_sensor_device_t` without leaving the sensor in an active streaming state if probing fails. For wiring into the framework detect table (AUTO_DETECT Kconfig, `ESP_CAM_SENSOR_DETECT_FN`, dynamic `-u`, static DECLARE/ENTRY), follow `.agents/skills/porting-new-sensor/SKILL.md` (or `.cursor/rules/20-porting-new-sensor.mdc`).

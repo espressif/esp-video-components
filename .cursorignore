@@ -1,0 +1,57 @@
+# ==========================================
+# ESP-IDF Build Artifacts & Generated Files
+# ==========================================
+build/
+**/build/
+sdkconfig.old
+# Keep sdkconfig.defaults / sdkconfig.defaults.<target> visible: they are
+# tracked ESP-IDF target defaults (sensor, PSRAM, etc.), not build artifacts.
+dependencies.lock
+
+# ==========================================
+# C / C++ Compiler Intermediates & Static Analysis
+# ==========================================
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+# Ignore generated Intel HEX dumps, but keep tracked sensor firmware (e.g. LT6911).
+*.hex
+!esp_cam_sensor/sensors/lt6911/fw/
+!esp_cam_sensor/sensors/lt6911/fw/**
+*.d
+*.gcno
+*.gcda
+*.gcov
+.cache/
+compile_commands.json
+
+# ==========================================
+# IDE, Debugger & Toolchain Configurations
+# ==========================================
+.vscode/
+.idea/
+.settings/
+.project
+.cproject
+*.swp
+*.swo
+*~
+
+# ==========================================
+# Sensitive Credentials & Device Certificates
+# ==========================================
+*.pem
+*.key
+*.crt
+*.der
+*.temp
+*.tmp
+*.log
+*.zip
+*secret*
+*password*
