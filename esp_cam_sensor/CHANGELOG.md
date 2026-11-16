@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added SC2337P `set_fps()` and aligned SC2336/SC2337P FPS/VTS handling: ceil VTS so actual FPS stays within the request, keep a stable nominal `cur_fps` for get→set, clamp exposure before shortening VTS (update `exposure_max` only after commit / hardware resync), and make `ESP_CAM_SENSOR_EXPOSURE_US` follow the dynamic VTS.
 - Fixed SC2337P V4L2_CID_EXPOSURE_ABSOLUTE readback to return exposure in 100-us V4L2 units
 - Fixed SC2336 V4L2_CID_EXPOSURE_ABSOLUTE readback to return exposure in 100-us V4L2 units
 - Removed the duplicate ADN module from the SC202CS default IPA JSON
