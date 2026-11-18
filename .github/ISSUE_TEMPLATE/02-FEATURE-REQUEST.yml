@@ -1,0 +1,59 @@
+# Repository-specific copy of the Espressif organization Feature Request form.
+name: "💡 Feature Request"
+description: "Suggest a new camera/video feature or enhancement."
+labels: ["type:feature"]
+
+body:
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "Checklist"
+      description: "Before submitting:"
+      options:
+        - label: "I checked for an existing feature request."
+          required: true
+        - label: "I described the feature and the reason for requesting it."
+          required: true
+        - label: "I included at least one use case."
+          required: true
+
+  - type: textarea
+    id: feature-description
+    attributes:
+      label: "Feature description"
+      description: "Describe what you need and the expected API or behavior."
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-cases
+    attributes:
+      label: "Use cases"
+      description: "Describe the target application, format/resolution/FPS requirements, and performance constraints."
+    validations:
+      required: true
+
+  - type: input
+    id: target-hardware
+    attributes:
+      label: "Target SoC / sensor (if relevant)"
+      description: "Include SoC/revision, sensor model, and interface for hardware-specific requests."
+      placeholder: "ESP32-P4 ECO 3 / OV5647 / MIPI-CSI"
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternatives"
+      description: "Describe workarounds or other approaches you considered."
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: "Additional context"
+      description: "Attach relevant examples, documentation, or reference implementations."
+    validations:
+      required: false

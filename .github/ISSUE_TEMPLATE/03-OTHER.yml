@@ -1,0 +1,46 @@
+# Repository-specific copy of the Espressif organization Other form.
+name: "💬 Support / Question"
+description: "Ask how to use esp-video-components or request configuration assistance."
+labels: ["type:support"]
+
+body:
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "Checklist"
+      description: "Before submitting:"
+      options:
+        - label: "I checked the documentation and searched existing issues."
+          required: true
+        - label: "I described what I am trying to accomplish."
+          required: true
+
+  - type: textarea
+    id: issue-description
+    attributes:
+      label: "Question or support request"
+      description: "Explain the desired result and where you are blocked."
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware-and-versions
+    attributes:
+      label: "Hardware and component versions (if relevant)"
+      description: "For camera issues include SoC/revision, sensor/module, interface, ESP-IDF commit, and component versions."
+      placeholder: |
+        SoC / chip revision: ...
+        Sensor / module: ...
+        Interface / format: ...
+        ESP-IDF version + SHA: ...
+        esp_video / esp_cam_sensor / esp_ipa: ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: "Additional context"
+      description: "Include configuration snippets, log messages, or screenshots when helpful."
+    validations:
+      required: false
