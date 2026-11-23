@@ -19,9 +19,14 @@
 #include "sdkconfig.h"
 
 #include "example_video_common.h"
+#include "esp_cam_sensor.h"
+#include "esp_video_device.h"
+#include "esp_video_device_common.h"
+#include "esp_video_ioctl.h"
 #include "esp_video_isp_pipeline.h"
 #include "esp_video_isp_ioctl.h"
 #include "esp_video_pipeline_isp.h"
+#include "linux/videodev2.h"
 
 #if CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER && CONFIG_ESP_VIDEO_ENABLE_MIPI_CSI_VIDEO_DEVICE
 
@@ -546,4 +551,370 @@ TEST_CASE("ISP pipeline get and set IPA state", "[video][isp_pipeline]")
     free(again);
     free(state);
 }
+
+#if CONFIG_CAMERA_SC2336 && CONFIG_CAMERA_SC2336_MIPI_RAW8_1280X720_30FPS && CONFIG_CAMERA_SC2336_MIPI_RAW10_640X480_50FPS
+
+#define SC2336_FMT_720P     "MIPI_2lane_24Minput_RAW8_1280x720_30fps"
+#define SC2336_FMT_VGA      "MIPI_2lane_24Minput_RAW10_640x480_50fps"
+#define SC2336_AE_WAIT_MS   2000
+#define SC2336_AE_POLL_MS   100
+#define SC2336_METER_OFFSET 12.0f
+
+static bool find_sc2336_format(int fd, const char *name, esp_cam_sensor_format_t *out)
+{
+    struct v4l2_sensor_format_enum sensor_enum;
+
+    for (uint32_t i = 0; ; i++) {
+        memset(&sensor_enum, 0, sizeof(sensor_enum));
+        sensor_enum.index = i;
+        if (ioctl(fd, VIDIOC_ENUM_SENSOR_FMT, &sensor_enum) != 0) {
+            return false;
+        }
+        if (sensor_enum.format.name && strcmp(sensor_enum.format.name, name) == 0) {
+            *out = sensor_enum.format;
+            return true;
+        }
+    }
+}
+
+static uint32_t query_sensor_max_exposure_us(int fd)
+{
+    struct v4l2_query_ext_ctrl qctrl;
+    esp_cam_sensor_format_t fmt;
+
+    memset(&qctrl, 0, sizeof(qctrl));
+    qctrl.id = V4L2_CID_EXPOSURE;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl));
+
+    memset(&fmt, 0, sizeof(fmt));
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_SENSOR_FMT, &fmt));
+    TEST_ASSERT_NOT_NULL(fmt.isp_info);
+    TEST_ASSERT_GREATER_THAN(0, fmt.isp_info->isp_v1_info.tline_ns);
+
+    return (uint32_t)(((uint64_t)qctrl.maximum * fmt.isp_info->isp_v1_info.tline_ns) / 1000);
+}
+
+static void start_capture(int fd)
+{
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    struct v4l2_requestbuffers req;
+    struct v4l2_buffer buf;
+
+    memset(&req, 0, sizeof(req));
+    req.count  = TEST_VIDEO_BUFFER_COUNT;
+    req.type   = type;
+    req.memory = V4L2_MEMORY_MMAP;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_REQBUFS, &req));
+
+    for (int i = 0; i < TEST_VIDEO_BUFFER_COUNT; i++) {
+        memset(&buf, 0, sizeof(buf));
+        buf.type   = type;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index  = i;
+        TEST_ESP_OK(ioctl(fd, VIDIOC_QUERYBUF, &buf));
+        TEST_ESP_OK(ioctl(fd, VIDIOC_QBUF, &buf));
+    }
+
+    TEST_ESP_OK(ioctl(fd, VIDIOC_STREAMON, &type));
+}
+
+static void stop_capture(int fd)
+{
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    struct v4l2_requestbuffers req;
+
+    TEST_ESP_OK(ioctl(fd, VIDIOC_STREAMOFF, &type));
+
+    memset(&req, 0, sizeof(req));
+    req.count  = 0;
+    req.type   = type;
+    req.memory = V4L2_MEMORY_MMAP;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_REQBUFS, &req));
+}
+
+static int32_t sc2336_get_ctrl(int fd, uint32_t ctrl_class, uint32_t id)
+{
+    struct v4l2_ext_controls controls;
+    struct v4l2_ext_control control;
+
+    memset(&controls, 0, sizeof(controls));
+    memset(&control, 0, sizeof(control));
+    controls.ctrl_class = ctrl_class;
+    controls.count = 1;
+    controls.controls = &control;
+    control.id = id;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls));
+    return control.value;
+}
+
+static void sc2336_set_ctrl(int fd, uint32_t ctrl_class, uint32_t id, int32_t value)
+{
+    struct v4l2_ext_controls controls;
+    struct v4l2_ext_control control;
+
+    memset(&controls, 0, sizeof(controls));
+    memset(&control, 0, sizeof(control));
+    controls.ctrl_class = ctrl_class;
+    controls.count = 1;
+    controls.controls = &control;
+    control.id = id;
+    control.value = value;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls));
+}
+
+static int32_t sc2336_non_default(int fd, uint32_t id, struct v4l2_query_ext_ctrl *qctrl)
+{
+    memset(qctrl, 0, sizeof(*qctrl));
+    qctrl->id = id;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_QUERY_EXT_CTRL, qctrl));
+    if (qctrl->default_value != qctrl->minimum) {
+        return (int32_t)qctrl->minimum;
+    }
+    TEST_ASSERT_NOT_EQUAL(qctrl->default_value, qctrl->maximum);
+    return (int32_t)qctrl->maximum;
+}
+
+static void restart_sc2336_isp_pipeline(void)
+{
+    esp_video_cam_t cam;
+    esp_video_isp_config_t config;
+    const esp_ipa_config_t *ipa_config;
+
+    TEST_ESP_OK(esp_video_isp_pipeline_deinit());
+    TEST_ASSERT_FALSE(esp_video_isp_pipeline_is_initialized());
+
+    TEST_ESP_OK(esp_video_device_common_get_video_cam("MIPI-CSI", &cam));
+    TEST_ASSERT_NOT_NULL(cam.sensor);
+    ipa_config = esp_ipa_pipeline_get_config(esp_cam_sensor_get_name(cam.sensor));
+    TEST_ASSERT_NOT_NULL(ipa_config);
+
+    memset(&config, 0, sizeof(config));
+    config.cam_dev = ESP_VIDEO_MIPI_CSI_DEVICE_NAME;
+    config.isp_dev = ESP_VIDEO_ISP1_DEVICE_NAME;
+    config.ipa_config = ipa_config;
+    TEST_ESP_OK(esp_video_isp_pipeline_init(&config));
+    TEST_ASSERT_TRUE(esp_video_isp_pipeline_is_initialized());
+}
+
+/* Wait until AGC has left the defaults. The samples are not a save baseline:
+ * another frame may update exposure or gain before the caller disables AGC.
+ */
+static void wait_sc2336_agc_pair(int fd, int32_t exposure_default, int32_t gain_default)
+{
+    int32_t gain = gain_default;
+    int32_t exposure = exposure_default;
+    int32_t prev_gain = gain_default;
+    int32_t prev_exposure = exposure_default;
+    uint32_t elapsed = 0;
+    uint32_t stable_ms = 0;
+    const uint32_t wait_ms = 5000;
+    const uint32_t need_stable_ms = 300;
+
+    while (elapsed <= wait_ms) {
+        gain = sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN);
+        exposure = sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE);
+        if (exposure != exposure_default && gain != gain_default &&
+                exposure == prev_exposure && gain == prev_gain) {
+            stable_ms += SC2336_AE_POLL_MS;
+            if (stable_ms >= need_stable_ms) {
+                return;
+            }
+        } else {
+            stable_ms = 0;
+        }
+        prev_gain = gain;
+        prev_exposure = exposure;
+        vTaskDelay(pdMS_TO_TICKS(SC2336_AE_POLL_MS));
+        elapsed += SC2336_AE_POLL_MS;
+    }
+
+    printf("AGC exposure %" PRIi32 " gain %" PRIi32 ", defaults exposure %" PRIi32 " gain %" PRIi32 "\n",
+           exposure, gain, exposure_default, gain_default);
+    TEST_ASSERT_NOT_EQUAL(exposure_default, exposure);
+    TEST_ASSERT_NOT_EQUAL(gain_default, gain);
+}
+
+static void wait_sensor_max_exposure(uint32_t expect_us)
+{
+    esp_video_isp_pipeline_sensor_ae_t ae = {0};
+    uint32_t elapsed = 0;
+
+    while (elapsed <= SC2336_AE_WAIT_MS) {
+        TEST_ESP_OK(esp_video_isp_pipeline_get_sensor_ae(&ae));
+        if (ae.max_exposure_us == expect_us) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(SC2336_AE_POLL_MS));
+        elapsed += SC2336_AE_POLL_MS;
+    }
+
+    printf("sensor max exposure %" PRIu32 " us, expect %" PRIu32 " us\n", ae.max_exposure_us, expect_us);
+    TEST_ASSERT_EQUAL_UINT32(expect_us, ae.max_exposure_us);
+}
+
+TEST_CASE("SC2336 sensor format refresh keeps IPA state", "[video][isp_pipeline][sc2336]")
+{
+    int fd;
+    float meter_offset = 0;
+    uint32_t exposure_720p;
+    uint32_t exposure_vga;
+    esp_cam_sensor_format_t fmt_720p;
+    esp_cam_sensor_format_t fmt_vga;
+    esp_video_isp_pipeline_sensor_ae_t ae;
+    struct v4l2_format format;
+
+    setUp();
+    TEST_ESP_OK(example_video_init());
+    TEST_ASSERT_TRUE(esp_video_isp_pipeline_is_initialized());
+
+    fd = open(TEST_APP_VIDEO_DEVICE, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    if (!find_sc2336_format(fd, SC2336_FMT_720P, &fmt_720p) ||
+            !find_sc2336_format(fd, SC2336_FMT_VGA, &fmt_vga)) {
+        close(fd);
+        TEST_ESP_OK(example_video_deinit());
+        TEST_IGNORE_MESSAGE("SC2336 720p and VGA formats are not enumerated");
+    }
+
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_SENSOR_FMT, &fmt_720p));
+    exposure_720p = query_sensor_max_exposure_us(fd);
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_SENSOR_FMT, &fmt_vga));
+    exposure_vga = query_sensor_max_exposure_us(fd);
+    TEST_ASSERT_NOT_EQUAL(exposure_720p, exposure_vga);
+
+    /* Back to 720p. Pipeline still holds the exposure range from init until ISP starts. */
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_SENSOR_FMT, &fmt_720p));
+    TEST_ESP_OK(esp_video_isp_pipeline_set_agc_meter_target_offset(SC2336_METER_OFFSET));
+
+    start_capture(fd);
+    wait_sensor_max_exposure(exposure_720p);
+
+    stop_capture(fd);
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_SENSOR_FMT, &fmt_vga));
+
+    TEST_ESP_OK(esp_video_isp_pipeline_get_sensor_ae(&ae));
+    TEST_ASSERT_EQUAL_UINT32(exposure_720p, ae.max_exposure_us);
+
+    start_capture(fd);
+    wait_sensor_max_exposure(exposure_vga);
+
+    memset(&format, 0, sizeof(format));
+    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_FMT, &format));
+    TEST_ASSERT_EQUAL_UINT32(fmt_vga.width, format.fmt.pix.width);
+    TEST_ASSERT_EQUAL_UINT32(fmt_vga.height, format.fmt.pix.height);
+
+    TEST_ESP_OK(esp_video_isp_pipeline_get_agc_meter_target_offset(&meter_offset));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, SC2336_METER_OFFSET, meter_offset);
+
+    stop_capture(fd);
+    close(fd);
+    TEST_ESP_OK(example_video_deinit());
+}
+
+TEST_CASE("SC2336 stream start keeps preset exposure and gain", "[video][isp_pipeline][sc2336]")
+{
+    int fd;
+    int32_t gain;
+    int32_t exposure;
+    int32_t gain_before;
+    int32_t exposure_before;
+    int32_t gain_applied;
+    int32_t exposure_applied;
+    struct v4l2_query_ext_ctrl gain_qctrl;
+    struct v4l2_query_ext_ctrl exposure_qctrl;
+    esp_cam_sensor_format_t fmt_720p;
+    esp_ipa_state_t *state;
+
+    setUp();
+    TEST_ESP_OK(example_video_init());
+    TEST_ASSERT_TRUE(esp_video_isp_pipeline_is_initialized());
+
+    fd = open(TEST_APP_VIDEO_DEVICE, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    if (!find_sc2336_format(fd, SC2336_FMT_720P, &fmt_720p)) {
+        close(fd);
+        TEST_ESP_OK(example_video_deinit());
+        TEST_IGNORE_MESSAGE("SC2336 720p format is not enumerated");
+    }
+
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_SENSOR_FMT, &fmt_720p));
+    TEST_ESP_OK(esp_video_isp_pipeline_set_agc_status(ESP_VIDEO_ISP_PIPELINE_AGC_DISABLE));
+
+    gain = sc2336_non_default(fd, V4L2_CID_GAIN, &gain_qctrl);
+    exposure = sc2336_non_default(fd, V4L2_CID_EXPOSURE, &exposure_qctrl);
+    sc2336_set_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN, gain);
+    sc2336_set_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE, exposure);
+    gain_before = sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN);
+    exposure_before = sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE);
+    TEST_ASSERT_EQUAL_INT32(gain, gain_before);
+    TEST_ASSERT_EQUAL_INT32(exposure, exposure_before);
+
+    start_capture(fd);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    TEST_ASSERT_EQUAL_INT32(gain_before, sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN));
+    TEST_ASSERT_EQUAL_INT32(exposure_before, sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE));
+
+    stop_capture(fd);
+
+    /* Put the sensor back to defaults, then let AGC apply its own non-default pair. */
+    sc2336_set_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN, (int32_t)gain_qctrl.default_value);
+    sc2336_set_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE, (int32_t)exposure_qctrl.default_value);
+    TEST_ESP_OK(esp_video_isp_pipeline_set_agc_status(ESP_VIDEO_ISP_PIPELINE_AGC_ENABLE));
+    TEST_ESP_OK(esp_video_isp_pipeline_set_agc_meter_target_offset(ESP_IPA_AGC_METER_TARGET_OFFSET_MAX));
+
+    start_capture(fd);
+    wait_sc2336_agc_pair(fd, (int32_t)exposure_qctrl.default_value, (int32_t)gain_qctrl.default_value);
+    TEST_ESP_OK(esp_video_isp_pipeline_set_agc_status(ESP_VIDEO_ISP_PIPELINE_AGC_DISABLE));
+    vTaskDelay(pdMS_TO_TICKS(200));
+    /* Freeze the pair that remains after disable. Save, restore, and the next
+     * stream start compare against these readings, not the poll samples.
+     */
+    gain_applied = sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN);
+    exposure_applied = sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE);
+    /* This pair is what set_ipa_state() must write back. If both are the
+     * defaults, a stream start that also writes the defaults still matches.
+     */
+    if (gain_applied == (int32_t)gain_qctrl.default_value &&
+            exposure_applied == (int32_t)exposure_qctrl.default_value) {
+        printf("IPA exposure %" PRIi32 " gain %" PRIi32 " still at defaults\n",
+               exposure_applied, gain_applied);
+    }
+    TEST_ASSERT_TRUE(gain_applied != (int32_t)gain_qctrl.default_value ||
+                     exposure_applied != (int32_t)exposure_qctrl.default_value);
+
+    state = calloc(1, sizeof(*state));
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ESP_OK(esp_video_isp_pipeline_get_ipa_state(state));
+    stop_capture(fd);
+
+    /*
+     * Rebuild the pipeline before restore. Writing the sensor defaults on this
+     * same pipeline leaves prev_gain_index and prev_exposure_val at the saved
+     * values, so set_ipa_state() drops the write.
+     */
+    restart_sc2336_isp_pipeline();
+    int32_t gain_rebuilt = sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN);
+    int32_t exposure_rebuilt = sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE);
+    /* Rebuild re-applies IPA init, so the readings need not match the saved pair. */
+    TEST_ASSERT_TRUE(gain_rebuilt != gain_applied || exposure_rebuilt != exposure_applied);
+
+    TEST_ESP_OK(esp_video_isp_pipeline_set_ipa_state(state));
+    TEST_ASSERT_EQUAL_INT32(gain_applied, sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN));
+    TEST_ASSERT_EQUAL_INT32(exposure_applied, sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE));
+
+    start_capture(fd);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    TEST_ASSERT_EQUAL_INT32(gain_applied, sc2336_get_ctrl(fd, V4L2_CID_USER_CLASS, V4L2_CID_GAIN));
+    TEST_ASSERT_EQUAL_INT32(exposure_applied, sc2336_get_ctrl(fd, V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE));
+
+    stop_capture(fd);
+    free(state);
+    close(fd);
+    TEST_ESP_OK(example_video_deinit());
+}
+
+#endif /* CONFIG_CAMERA_SC2336 && formats */
 #endif /* CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER && CONFIG_ESP_VIDEO_ENABLE_MIPI_CSI_VIDEO_DEVICE */

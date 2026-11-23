@@ -106,6 +106,7 @@ static esp_video_isp_t *s_esp_video_isp;
 static _lock_t s_isp_lock;
 
 static esp_err_t isp_pipeline_set_statistics_window(esp_video_isp_t *isp, uint32_t target_windows, uint32_t left, uint32_t top, uint32_t width, uint32_t height);
+static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_default);
 
 /**
  * @brief Print ISP statistics data
@@ -1201,6 +1202,31 @@ static void isp_stats_to_queue(esp_video_isp_t *isp, esp_video_isp_stats_t *stat
     _lock_release(&s_isp_lock);
 }
 
+/**
+ * @brief Refresh IPA sensor parameters after MIPI-CSI stream on starts the ISP.
+ *
+ * The first statistics buffer of this stream carries
+ * ESP_VIDEO_ISP_STATS_FLAG_STARTED. Read the current sensor format and the
+ * exposure and gain already programmed by the application, and publish them
+ * together. Leave the IPA pipeline running. Re-initializing it would apply the
+ * init metadata again and make the image jump, or stay at a wrong color and
+ * brightness.
+ */
+static void isp_on_processor_started(esp_video_isp_t *isp)
+{
+    /* Read the exposure and gain already programmed by the application. */
+    _lock_acquire(&s_isp_lock);
+    esp_err_t ret = config_cam_sensor(isp->cam_fd, isp, false);
+    isp->sensor_stats_seq = 0;
+    _lock_release(&s_isp_lock);
+
+    if (ret == ESP_OK) {
+        ESP_LOGD(TAG, "ISP processor started, refresh sensor done");
+    } else {
+        ESP_LOGE(TAG, "failed to update sensor after ISP start");
+    }
+}
+
 static void isp_task(void *p)
 {
     esp_err_t ret;
@@ -1208,6 +1234,8 @@ static void isp_task(void *p)
     esp_video_isp_t *isp = (esp_video_isp_t *)p;
 
     while (1) {
+        esp_video_isp_stats_t *isp_stats;
+
         memset(&buf, 0, sizeof(buf));
         buf.type   = V4L2_BUF_TYPE_META_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
@@ -1216,11 +1244,17 @@ static void isp_task(void *p)
             continue;
         }
 
+        isp_stats = isp->isp_stats[buf.index];
+
+        if (isp_stats->flags & ESP_VIDEO_ISP_STATS_FLAG_STARTED) {
+            isp_on_processor_started(isp);
+        }
+
         get_sensor_state(isp, buf.index);
 
-        isp_stats_to_queue(isp, isp->isp_stats[buf.index]);
+        isp_stats_to_queue(isp, isp_stats);
 
-        isp_stats_to_ipa_stats(isp->isp_stats[buf.index], &isp->ipa_stats);
+        isp_stats_to_ipa_stats(isp_stats, &isp->ipa_stats);
         if (ioctl(isp->isp_fd, VIDIOC_QBUF, &buf) != 0) {
             ESP_LOGE(TAG, "failed to queue video frame");
         }
@@ -1241,10 +1275,22 @@ static void isp_task(void *p)
     vTaskDelete(NULL);
 }
 
-static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_isp_t *isp)
+/**
+ * @brief Query camera controls and fill IPA sensor parameters.
+ *
+ * @param fd             Camera device file descriptor
+ * @param isp            ISP pipeline object
+ * @param apply_default  true: write the control default (pipeline init).
+ *                       false: read the current exposure and gain (stream start).
+ *                       Stream start must not overwrite values restored or set
+ *                       by the application before VIDIOC_STREAMON.
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - Others if a supported control cannot be read or written
+ */
+static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_default)
 {
-    int fd;
-    int owner = 0;
     esp_err_t ret;
     struct v4l2_format format;
     struct v4l2_query_ext_ctrl qctrl;
@@ -1254,23 +1300,24 @@ static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_is
     esp_cam_motor_format_t motor_format;
 #endif
 
-    fd = open(config->cam_dev, O_RDWR);
-    ESP_RETURN_ON_FALSE(fd > 0, ESP_ERR_INVALID_ARG, TAG, "failed to open %s", config->cam_dev);
-    print_dev_info(fd);
-
-    ret = ioctl(fd, VIDIOC_SET_OWNER, &owner);
-    ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set owner=0");
-
     qctrl.id = V4L2_CID_GAIN;
     ret = ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl);
     if (ret == 0) {
+        memset(&controls, 0, sizeof(controls));
+        memset(control, 0, sizeof(control));
         controls.ctrl_class = V4L2_CID_USER_CLASS;
         controls.count      = 1;
         controls.controls   = control;
         control[0].id       = V4L2_CID_GAIN;
-        control[0].value    = qctrl.default_value;
-        ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
-        ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set gain");
+        if (apply_default) {
+            control[0].value = qctrl.default_value;
+            ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
+            ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set gain");
+        } else {
+            ret = ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls);
+            ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to get gain");
+            isp->prev_gain_index = control[0].value;
+        }
 
         isp->sensor.min_gain = 1.0;
         if (qctrl.type == V4L2_CTRL_TYPE_INTEGER) {
@@ -1317,40 +1364,55 @@ static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_is
         isp->sensor.cur_gain = 1.0;
         isp->sensor.min_gain = 1.0;
         isp->sensor.max_gain = 1.0;
+        isp->sensor.step_gain = 0.0;
         isp->sensor_attr.gain = 0;
     }
 
     qctrl.id = V4L2_CID_EXPOSURE;
     ret = ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl);
     if (ret == 0) {
+        bool exposure_value_valid = false;
+
+        memset(&controls, 0, sizeof(controls));
+        memset(control, 0, sizeof(control));
         controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
         controls.count      = 1;
         controls.controls   = control;
         control[0].id       = V4L2_CID_EXPOSURE;
-        control[0].value    = qctrl.default_value;
-        ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
-        ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set exposure value");
+        if (apply_default) {
+            control[0].value = qctrl.default_value;
+            ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
+            ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set exposure value");
+            exposure_value_valid = true;
+        } else if (ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls) == 0) {
+            exposure_value_valid = true;
+        } else {
+            /* Query success only means the control exists. OV5647 exposes a write-only AE target. */
+            ESP_LOGD(TAG, "V4L2_CID_EXPOSURE value is not readable");
+        }
 
         esp_cam_sensor_format_t sensor_format;
         ret = ioctl(fd, VIDIOC_G_SENSOR_FMT, &sensor_format);
         ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to get sensor format");
 
         isp->sensor_tline_ns = sensor_format.isp_info->isp_v1_info.tline_ns;
-        isp->prev_exposure_val = control[0].value;
-
         isp->sensor.min_exposure = REG_TO_US(qctrl.minimum, isp);
         isp->sensor.max_exposure = REG_TO_US(qctrl.maximum, isp);
         isp->sensor.step_exposure = REG_TO_US(qctrl.step, isp);
-        isp->sensor.cur_exposure = REG_TO_US(control[0].value, isp);
-
         isp->sensor_attr.exposure = 1;
+        if (exposure_value_valid) {
+            isp->prev_exposure_val = control[0].value;
+            isp->sensor.cur_exposure = REG_TO_US(control[0].value, isp);
+        }
 
         ESP_LOGD(TAG, "Exposure time:");
         ESP_LOGD(TAG, "  tline:   %"PRIu32, isp->sensor_tline_ns);
         ESP_LOGD(TAG, "  min:     %"PRIi64, qctrl.minimum);
         ESP_LOGD(TAG, "  max:     %"PRIi64, qctrl.maximum);
         ESP_LOGD(TAG, "  step:    %"PRIu64, qctrl.step);
-        ESP_LOGD(TAG, "  current: %"PRIi32, control[0].value);
+        if (exposure_value_valid) {
+            ESP_LOGD(TAG, "  current: %"PRIi32, control[0].value);
+        }
     } else {
         ESP_LOGD(TAG, "V4L2_CID_EXPOSURE is not supported");
 
@@ -1361,6 +1423,7 @@ static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_is
         isp->sensor.cur_exposure = 1;
         isp->sensor.min_exposure = 1;
         isp->sensor.max_exposure = 1;
+        isp->sensor.step_exposure = 0;
         isp->sensor_attr.exposure = 0;
     }
 
@@ -1445,6 +1508,7 @@ static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_is
         ESP_LOGD(TAG, "  current: %"PRIi32" on=%d", control[0].value, isp->sensor.ir_led_on);
     } else {
         ESP_LOGD(TAG, "V4L2_CID_IR_LED_BRIGHTNESS is not supported");
+        isp->sensor.ir_led_on = false;
     }
 #endif
 
@@ -1525,6 +1589,27 @@ static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_is
         isp->sensor.width = format.fmt.pix.width;
         isp->sensor.height = format.fmt.pix.height;
     }
+
+    return ESP_OK;
+
+fail_0:
+    return ret;
+}
+
+static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_isp_t *isp)
+{
+    int fd;
+    int owner = 0;
+    esp_err_t ret;
+
+    fd = open(config->cam_dev, O_RDWR);
+    ESP_RETURN_ON_FALSE(fd > 0, ESP_ERR_INVALID_ARG, TAG, "failed to open %s", config->cam_dev);
+    print_dev_info(fd);
+
+    ret = ioctl(fd, VIDIOC_SET_OWNER, &owner);
+    ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set owner");
+
+    ESP_GOTO_ON_ERROR(config_cam_sensor(fd, isp, true), fail_0, TAG, "failed to configure sensor");
 
     isp->cam_fd = fd;
 

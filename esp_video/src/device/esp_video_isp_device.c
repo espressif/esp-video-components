@@ -223,6 +223,8 @@ struct isp_video {
     /* ISP bypass mode */
     uint8_t isp_raw_bypass           : 1;
 
+    uint8_t stats_started            : 1;
+
     /* Statistics data */
 
     uint64_t seq;
@@ -556,6 +558,10 @@ static esp_err_t isp_stats_done(struct isp_video *isp_video, const void *buffer,
         target_flags |= ISP_STATS_AWB_FLAG;
     }
     if ((isp_video->stats_buffer->flags & target_flags) == target_flags) {
+        if (isp_video->stats_started) {
+            isp_video->stats_buffer->flags |= ESP_VIDEO_ISP_STATS_FLAG_STARTED;
+            isp_video->stats_started = false;
+        }
         isp_video->stats_buffer->seq = isp_video->seq++;
         META_VIDEO_DONE_BUF(isp_video->video, isp_video->stats_buffer, sizeof(esp_video_isp_stats_t));
         isp_video->stats_buffer = NULL;
@@ -2577,12 +2583,14 @@ esp_err_t esp_video_isp_video_device_add_isp_proc(isp_proc_handle_t isp_proc, ui
         isp_video->af_support = 0;
     }
 
+    isp_video->stats_started = true;
     ESP_GOTO_ON_ERROR(isp_start_pipeline(isp_video), fail_2, TAG, "failed to start ISP pipeline");
 
     ISP_UNLOCK(&s_isp_video);
     return ESP_OK;
 
 fail_2:
+    isp_video->stats_started = false;
     if (crop_required) {
         isp_stop_crop(isp_video);
     }
