@@ -5,7 +5,10 @@ menuconfig CAM_LED_TCJ60
     help
         Enable support for the TCJ60 white fill light dimmed by LEDC PWM, e.g. driven by a MOSFET or a
         constant current driver with a PWM dimming input. Use ESP_CAM_LED_HW_TYPE_LEDC, the control
-        pin is the PWM output and the enable pin is optional.
+        pin is the PWM output and the enable pin is optional. Without an independent enable pin, the
+        board should provide an off-state bias on the DIM pin (pull-down for active-high, pull-up for
+        active-low) to avoid a brief flash during channel teardown on ESP-IDF >= 6.0 when pad hold is
+        unavailable.
 
 if CAM_LED_TCJ60
     config CAM_LED_TCJ60_LEDC_TIMER
@@ -37,4 +40,22 @@ if CAM_LED_TCJ60
         default n
         help
             Invert the PWM output if a low level turns the LED on.
+
+    choice CAM_LED_TCJ60_BRIGHTNESS_MODE
+        prompt "Brightness control mode"
+        default CAM_LED_TCJ60_BRIGHTNESS_3_LEVEL
+        help
+            Select the brightness range reported by TCJ60.
+
+        config CAM_LED_TCJ60_BRIGHTNESS_3_LEVEL
+            bool "3 levels (0: off, 1: 50%, 2: 100%)"
+            help
+                Legacy 3-level mode for white fill light (brightness range 0 to 2).
+
+        config CAM_LED_TCJ60_BRIGHTNESS_FULL_DUTY
+            bool "Full duty range (0 to 100%)"
+            help
+                Continuous PWM dimming mode (brightness range 0 to 100, step 1).
+                Required by the IPA IR LED brightness adjustment algorithm.
+    endchoice
 endif

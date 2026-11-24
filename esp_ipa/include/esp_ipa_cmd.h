@@ -31,6 +31,10 @@ extern "C" {
 #define ESP_IPA_IOC_TYPE_AWB        3
 #define ESP_IPA_IOC_TYPE_ACC        4
 #define ESP_IPA_IOC_TYPE_IAN        5
+#define ESP_IPA_IOC_TYPE_WL         6
+#define ESP_IPA_IOC_TYPE_ADN        7
+#define ESP_IPA_IOC_TYPE_AEN        8
+#define ESP_IPA_IOC_TYPE_IR         9
 
 #define ESP_IPA_AGC_S_STATUS        ESP_IPA_IOW(ESP_IPA_IOC_TYPE_AGC,  0, int)
 #define ESP_IPA_AGC_G_STATUS        ESP_IPA_IOR(ESP_IPA_IOC_TYPE_AGC,  1, int)
@@ -66,13 +70,8 @@ extern "C" {
 #define ESP_IPA_IAN_S_CT_STATUS     ESP_IPA_IOW(ESP_IPA_IOC_TYPE_IAN,  0, int) /* 0 stops IAN color-temperature estimation; non-zero runs it and sets the CT index to -1 */
 #define ESP_IPA_IAN_G_CT_STATUS     ESP_IPA_IOR(ESP_IPA_IOC_TYPE_IAN,  1, int)
 
-#define ESP_IPA_IOC_TYPE_WL         6
-
 #define ESP_IPA_WL_S_CONFIG         ESP_IPA_IOW(ESP_IPA_IOC_TYPE_WL,   0, esp_ipa_wl_config_t)
 #define ESP_IPA_WL_G_CONFIG         ESP_IPA_IOR(ESP_IPA_IOC_TYPE_WL,   1, esp_ipa_wl_config_t)
-
-#define ESP_IPA_IOC_TYPE_ADN        7
-#define ESP_IPA_IOC_TYPE_AEN        8
 
 #define ESP_IPA_ADN_S_STATUS        ESP_IPA_IOW(ESP_IPA_IOC_TYPE_ADN, 0, int) /* 0 stops ADN; non-zero runs it and sets each running block index to -1 */
 #define ESP_IPA_ADN_G_STATUS        ESP_IPA_IOR(ESP_IPA_IOC_TYPE_ADN, 1, int)

@@ -14,6 +14,12 @@ extern "C" {
 /**
  * @brief Configure the LEDC PWM output and create the LED device, the LED is off after this call.
  *
+ * @note On ESP-IDF >= 6.0, deleting the device or unwinding a failed detect deconfigures the LEDC
+ *       channel, which briefly disables the PWM GPIO output driver before switching it back to plain
+ *       GPIO output. If no independent enable pin (`gpio_en`) is wired and the PWM pin does not
+ *       support pad hold, the board should bias the DIM line to the off level (pull-down for
+ *       active-high, pull-up for active-low) to prevent a brief flash.
+ *
  * @param[in] config Configuration of the LED, type must be ESP_CAM_LED_HW_TYPE_LEDC.
  * @return
  *      - Camera LED device handle on success, otherwise, failed.

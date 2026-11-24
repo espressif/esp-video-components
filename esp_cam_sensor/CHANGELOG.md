@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed TCJ60 LED driver to deconfigure the LEDC channel on ESP-IDF >= 6.0 (clearing `occupied_pin_mask` and GPIO reservation), detach the PWM GPIO from the LEDC channel, and hold the off level (matching `CONFIG_CAM_LED_TCJ60_OUTPUT_INVERT`) on delete and post-channel-config initialization failures
+- Added a menuconfig brightness mode choice (`CAM_LED_TCJ60_BRIGHTNESS_MODE`) to the TCJ60 LED driver to select between 3-level control (0 to 2) and full duty range PWM control (0 to 100%). `esp_cam_led_dev_info_t` reports `brightness_range_step` 1 for TCJ60 and IR2835
 - Updated SC2337P IR IPA JSON (`sc2337p_ir.json`): 1920x1080 night LSC (`disable_gain` 20, `scale` 0.5), night Bayer filter, demosaic, sharpen, gamma 0.4545 and contrast 160; `day_keep_time_us` is 0 and `night_luma_threshold` is 4.0; wider night AWB red/blue ranges; rescaled day LSC tables; ACC saturation uses a luma table that sets saturation to 0 at low luma
 - Added SC2337P `set_fps()` and aligned SC2336/SC2337P FPS/VTS handling: ceil VTS so actual FPS stays within the request, keep a stable nominal `cur_fps` for get→set, clamp exposure before shortening VTS (update `exposure_max` only after commit / hardware resync), and make `ESP_CAM_SENSOR_EXPOSURE_US` follow the dynamic VTS.
 - Fixed SC2337P V4L2_CID_EXPOSURE_ABSOLUTE readback to return exposure in 100-us V4L2 units

@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <inttypes.h>
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_cam_led.h"
 #include "tcj60.h"
@@ -15,7 +16,21 @@
 #define TCJ60_CHANNEL             ((ledc_channel_t)CONFIG_CAM_LED_TCJ60_LEDC_CHANNEL)
 #define TCJ60_FREQ_HZ             CONFIG_CAM_LED_TCJ60_FREQ_HZ
 #define TCJ60_MAX_DUTY_RES        LEDC_TIMER_11_BIT
+#if CONFIG_CAM_LED_TCJ60_BRIGHTNESS_FULL_DUTY
+#define TCJ60_BRIGHTNESS_MAX      100     /* 0 to 100% full duty range, converted to the LEDC duty here */
+#define TCJ60_MIN_DUTY_RES        LEDC_TIMER_7_BIT /* 2^7 = 128 >= 100 ensures step 1 maps to distinct duties */
+#else
 #define TCJ60_BRIGHTNESS_MAX      2       /* 3 levels: 0 off, 1 half, 2 full, converted to the LEDC duty here */
+#define TCJ60_MIN_DUTY_RES        LEDC_TIMER_1_BIT
+#endif
+
+#if CONFIG_CAM_LED_TCJ60_OUTPUT_INVERT
+#define TCJ60_OFF_LEVEL           1
+#define TCJ60_OFF_PULL_MODE       GPIO_PULLUP_ONLY
+#else
+#define TCJ60_OFF_LEVEL           0
+#define TCJ60_OFF_PULL_MODE       GPIO_PULLDOWN_ONLY
+#endif
 
 typedef struct {
     esp_cam_led_dev_info_t info;
@@ -83,16 +98,66 @@ static esp_err_t tcj60_priv_ioctl(esp_cam_led_device_t *dev, uint32_t cmd, void 
     return ret;
 }
 
+static void tcj60_release_channel(gpio_num_t gpio)
+{
+    bool valid_gpio = GPIO_IS_VALID_OUTPUT_GPIO(gpio);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    bool held = false;
+#endif
+
+    /* Stop the LEDC channel at the off state first (idle_level 0 is inverted in hardware when output_invert is set). */
+    ledc_stop(TCJ60_SPEED_MODE, TCJ60_CHANNEL, 0);
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    if (valid_gpio) {
+        /* Latch the off output state on the pad before deconfigure calls gpio_output_disable(),
+         * so a pin without an independent EN does not float during the transition. When pad hold
+         * is not supported on this GPIO, apply the internal pull toward the off level as best-effort
+         * bias (board-level off bias is still required for guaranteed glitch-free shutdown). */
+        held = (gpio_hold_en(gpio) == ESP_OK);
+        if (!held) {
+            gpio_set_pull_mode(gpio, TCJ60_OFF_PULL_MODE);
+        }
+    }
+    /* Deconfigure the LEDC channel so IDF clears occupied_pin_mask and revokes GPIO reservation;
+     * otherwise a later deconfigure after reusing this channel on another pin would disable this GPIO's output. */
+    ledc_channel_config_t channel = {
+        .speed_mode = TCJ60_SPEED_MODE,
+        .channel = TCJ60_CHANNEL,
+        .deconfigure = true,
+    };
+    ledc_channel_config(&channel);
+#endif
+
+    if (valid_gpio) {
+        /* Pre-load the GPIO output latch with the off level, then switch the GPIO matrix
+         * back to plain GPIO output so reusing this LEDC channel on another pin cannot
+         * drive the old LED and the pin stays driven at the off level. */
+        gpio_set_level(gpio, TCJ60_OFF_LEVEL);
+        gpio_config_t conf = {
+            .pin_bit_mask = 1ULL << gpio,
+                                 .mode = GPIO_MODE_OUTPUT,
+        };
+        gpio_config(&conf);
+        gpio_set_level(gpio, TCJ60_OFF_LEVEL);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        if (held) {
+            gpio_hold_dis(gpio);
+        }
+#endif
+    }
+}
+
 static esp_err_t tcj60_delete(esp_cam_led_device_t *dev)
 {
     tcj60_priv_t *priv = (tcj60_priv_t *)dev->reserved;
 
     ESP_LOGW(TAG, "delete tcj60 (%p)", dev);
-    /* The pin stays driven at the off level, a reset pin is pulled up and may turn the LED on */
-    ledc_stop(TCJ60_SPEED_MODE, TCJ60_CHANNEL, 0);
     if (dev->gpio_en != -1) {
         gpio_set_level(dev->gpio_en, 0);
     }
+    /* Detach the GPIO from the LEDC channel and keep it driven at the off level */
+    tcj60_release_channel(dev->gpio_ctrl);
     /* The LEDC timer may be shared with other channels, so it is kept */
     pthread_mutex_destroy(&dev->lock);
     free(priv);
@@ -134,10 +199,9 @@ esp_cam_led_device_t *tcj60_detect(const esp_cam_led_config_t *config)
     };
     /*
      * The LEDC clock must reach freq_hz * 2^duty_resolution. LEDC_AUTO_CLK does not tell which clock it selects,
-     * so the resolution is lowered until the timer accepts it. The brightness has only 3 levels, so a lower
-     * resolution does not matter.
+     * so the resolution is lowered until the timer accepts it, down to TCJ60_MIN_DUTY_RES.
      */
-    while ((ret = ledc_timer_config(&timer)) != ESP_OK && timer.duty_resolution > LEDC_TIMER_1_BIT) {
+    while ((ret = ledc_timer_config(&timer)) != ESP_OK && timer.duty_resolution > TCJ60_MIN_DUTY_RES) {
         timer.duty_resolution--;
     }
     if (ret != ESP_OK) {
@@ -187,6 +251,7 @@ esp_cam_led_device_t *tcj60_detect(const esp_cam_led_config_t *config)
     priv->info.spectrum = ESP_CAM_LED_SPECTRUM_VISIBLE;
     priv->info.brightness_range_min = 0;
     priv->info.brightness_range_max = TCJ60_BRIGHTNESS_MAX;
+    priv->info.brightness_range_step = 1;
     /* LEDC accepts 2^duty_resolution as fully on */
     priv->duty_max = 1UL << timer.duty_resolution;
 
@@ -210,6 +275,6 @@ err_free:
         gpio_set_level(config->gpio_en, 0);
     }
 err_stop:
-    ledc_stop(TCJ60_SPEED_MODE, TCJ60_CHANNEL, 0);
+    tcj60_release_channel(config->gpio_ctrl);
     return NULL;
 }

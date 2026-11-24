@@ -40,6 +40,7 @@ typedef struct {
     esp_cam_led_spectrum_type_t spectrum; /* Spectrum response type */
     uint32_t   brightness_range_min;  /* Minimum measurable brightness */
     uint32_t   brightness_range_max;  /* Maximum measurable brightness */
+    uint32_t   brightness_range_step; /* Brightness step. 0 means the caller treats the step as 1 */
 } esp_cam_led_dev_info_t;
 
 /**

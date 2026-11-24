@@ -356,6 +356,7 @@ static const esp_cam_led_dev_info_t s_led_info = {
     .spectrum = ESP_CAM_LED_SPECTRUM_IR,
     .brightness_range_min = 0,
     .brightness_range_max = 1,
+    .brightness_range_step = 1,
 };
 
 static int stub_led_ioctl(esp_cam_led_device_t *dev, uint32_t cmd, void *arg)

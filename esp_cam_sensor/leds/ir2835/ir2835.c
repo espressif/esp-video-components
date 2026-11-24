@@ -80,6 +80,7 @@ static const esp_cam_led_dev_info_t ir2835_info = {
     .spectrum = ESP_CAM_LED_SPECTRUM_IR,
     .brightness_range_min = 0,
     .brightness_range_max = 1,
+    .brightness_range_step = 1,
 };
 
 esp_cam_led_device_t *ir2835_detect(const esp_cam_led_config_t *config)

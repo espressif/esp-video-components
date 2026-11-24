@@ -172,13 +172,21 @@ With the ISP pipeline controller enabled, this sequence runs automatically. The 
 
 Select the drivers before the video-device options. `Enable MIPI-CSI IR-Cut Support` stays hidden until an IR-Cut driver is selected, and `Enable MIPI-CSI LED Support` stays hidden until both that IR-Cut option and an LED driver are selected. `Camera LED Control Configuration` is available on chips that have an on-chip ISP.
 
-```
+Choose the LED driver according to the control mode on your board:
+
+- **GPIO on/off mode (`0–1`)**: use `IR2835`.
+- **LEDC PWM dimming mode (`0–100`, step `1`)**: use `TCJ60` and select `Full duty range (0 to 100%)` under `Brightness control mode`. This mode is required to enable the IPA automatic IR LED brightness adjustment (the default 3-level mode reports `0–2` and IR2835 GPIO mode reports `0–1`, both of which are below the IPA default `min_limited` and minimum step count).
+
+```text
 Component config  --->
     Espressif Camera Sensors Configurations  --->
         Camera IRCUT Control Configuration  --->
             [*] AP1511B
         Camera LED Control Configuration  --->
-            [*] IR2835
+            [*] IR2835                          # Recommended for GPIO 0-1 on/off mode
+            [*] TCJ60  --->                     # Recommended for LEDC PWM dimming mode
+                Brightness control mode (Full duty range (0 to 100%))  --->
+                    (X) Full duty range (0 to 100%)
     Espressif Video Configuration  --->
         [*] Enable MIPI-CSI based Video Device  --->
             [*] Enable MIPI-CSI IR-Cut Support
@@ -187,9 +195,11 @@ Component config  --->
 
 `AP1511B` waits 1000 ms by default after each filter switch so the filter can settle. Increase `Waiting time for stabilization after switching (milliseconds)` when the filter moves slowly or sometimes sticks.
 
-Then fill the pins under the MIPI-CSI camera sensor. `Enable LED Control` appears only after `Enable IR-Cut Control` is selected. Replace `-1` with the GPIO wired on the board.
+When using `TCJ60`, also check `LEDC timer`, `LEDC channel`, `PWM frequency (Hz)`, and `Low level turns the LED on` under `TCJ60` so they do not conflict with the camera XCLK LEDC timer/channel.
 
-```
+Then select the LED hardware type and fill the pins under the MIPI-CSI camera sensor. `Enable LED Control` appears only after `Enable IR-Cut Control` is selected. Replace `-1` with the GPIO wired on the board.
+
+```text
 Example Video Initialization Configuration  --->
     Select and Set Camera Sensor Interface  --->
         [*] MIPI-CSI  --->
@@ -197,6 +207,9 @@ Example Video Initialization Configuration  --->
                 (-1) IR-Cut FBC Pin
                 (-1) IR-Cut EN Pin
             [*] Enable LED Control
+                LED Hardware Type  --->
+                    ( ) GPIO (IR2835)           # Select for GPIO 0-1 on/off mode
+                    (X) LEDC (TCJ60)            # Select for LEDC PWM dimming mode
                 (-1) LED Control Pin
                 (-1) LED Enable Pin
 ```
@@ -205,10 +218,10 @@ Example Video Initialization Configuration  --->
 |-----|------------|------|
 | IR-Cut FBC Pin | AP1511B forward/backward control | Pin is not connected |
 | IR-Cut EN Pin | AP1511B enable | Pin is not connected |
-| LED Control Pin | IR LED on/off. IR2835 drives this GPIO high to turn the LED on and low to turn it off | Skip LED initialization |
-| LED Enable Pin | Passed through to the LED driver | Pin is not used |
+| LED Control Pin | GPIO switch pin for `IR2835` (high = on, low = off), or LEDC PWM dimming output pin for `TCJ60` | Skip LED initialization |
+| LED Enable Pin | Optional LED supply enable pin passed to the driver (`TCJ60` drives it high; `IR2835` does not drive it) | Pin is not used |
 
-IR2835 does not drive `LED Enable Pin`. Leave it at `-1`. A later LED driver may use this pin to enable the LED supply.
+`IR2835` does not drive `LED Enable Pin`, so leave it at `-1` for GPIO mode. `TCJ60` drives `LED Enable Pin` high when a valid GPIO is configured, or leave it at `-1` if the board does not wire a separate enable pin.
 
 ### DVP Development Kit
 

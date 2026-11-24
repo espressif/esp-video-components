@@ -962,7 +962,17 @@
                     ]
                 },
                 "night_red_gain": 1.0,
-                "night_blue_gain": 1.0
+                "night_blue_gain": 1.0,
+                "brightness_adjust":
+                {
+                    "enable": true,
+                    "start": 50,
+                    "factor_threshold": 40,
+                    "ratio_step_min": 0.1,
+                    "min_limited": 5,
+                    "step_min_count": 5,
+                    "luma_env": "env.luma.org_avg"
+                }
             }
         }
     }
