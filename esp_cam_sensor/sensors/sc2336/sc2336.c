@@ -5,6 +5,8 @@
  */
 
 #include <string.h>
+#include <stdbool.h>
+#include <inttypes.h>
 #include <sys/param.h>
 #include <pthread.h>
 #include <freertos/FreeRTOS.h>
@@ -34,12 +36,15 @@ typedef struct {
     uint32_t exposure_val;
     uint32_t exposure_max;
     uint32_t gain_index; // current gain index
+    uint32_t frame_time_us; /*!< Sensor frame period from measured or worst-case VTS */
     uint16_t cur_vts;    // current vts
     uint16_t cur_fps;    // current fps
     pthread_mutex_t exposure_mutex; // Protects exposure_max & exposure register access with VTS update
 
     uint32_t vflip_en : 1;
     uint32_t hmirror_en : 1;
+    uint32_t vts_known : 1; /*!< 1: cur_vts/frame_time_us from HW or commit; 0: worst-case VTS_MAX period */
+    uint32_t exposure_val_known : 1; /*!< 1: exposure_val matches HW; 0: stale after failed readback */
 } sc2336_para_t;
 
 struct sc2336_cam {
@@ -1453,13 +1458,152 @@ static int get_sc2336_dvp_actual_format_index(void)
 }
 #endif
 
+#if CONFIG_CAMERA_SC2336_TEST_HOOKS
+#define SC2336_TEST_SCCB_LOG_MAX 128
+
+typedef struct {
+    uint16_t reg;
+    uint8_t val;
+    uint8_t is_write;
+} sc2336_test_sccb_op_t;
+
+static unsigned s_sc2336_fail_vts_h_writes;
+static unsigned s_sc2336_fail_vts_l_writes;
+static unsigned s_sc2336_fail_vts_reads;
+static unsigned s_sc2336_fail_exp_reads;
+static bool s_sc2336_force_exposure_unknown;
+static unsigned s_sc2336_sccb_delay_ms;
+static bool s_sc2336_sccb_delay_entered;
+static sc2336_test_sccb_op_t s_sc2336_sccb_log[SC2336_TEST_SCCB_LOG_MAX];
+static unsigned s_sc2336_sccb_log_count;
+static bool s_sc2336_sccb_log_enable;
+
+static void sc2336_test_sccb_log_push(uint16_t reg, uint8_t val, bool is_write)
+{
+    if (!s_sc2336_sccb_log_enable || s_sc2336_sccb_log_count >= SC2336_TEST_SCCB_LOG_MAX) {
+        return;
+    }
+    s_sc2336_sccb_log[s_sc2336_sccb_log_count].reg = reg;
+    s_sc2336_sccb_log[s_sc2336_sccb_log_count].val = val;
+    s_sc2336_sccb_log[s_sc2336_sccb_log_count].is_write = is_write ? 1 : 0;
+    s_sc2336_sccb_log_count++;
+}
+
+void sc2336_test_inject_fail_vts_h_writes(unsigned count)
+{
+    s_sc2336_fail_vts_h_writes = count;
+}
+
+void sc2336_test_inject_fail_vts_l_writes(unsigned count)
+{
+    s_sc2336_fail_vts_l_writes = count;
+}
+
+void sc2336_test_inject_fail_vts_reads(unsigned count)
+{
+    s_sc2336_fail_vts_reads = count;
+}
+
+void sc2336_test_inject_fail_exp_reads(unsigned count)
+{
+    s_sc2336_fail_exp_reads = count;
+}
+
+void sc2336_test_force_exposure_unknown(bool enable)
+{
+    s_sc2336_force_exposure_unknown = enable;
+}
+
+void sc2336_test_inject_sccb_delay_ms(unsigned delay_ms)
+{
+    __atomic_store_n(&s_sc2336_sccb_delay_entered, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_sc2336_sccb_delay_ms, delay_ms, __ATOMIC_RELEASE);
+}
+
+bool sc2336_test_sccb_delay_entered(void)
+{
+    return __atomic_load_n(&s_sc2336_sccb_delay_entered, __ATOMIC_ACQUIRE);
+}
+
+static void sc2336_test_maybe_delay_sccb(void)
+{
+    unsigned delay_ms_value = __atomic_exchange_n(&s_sc2336_sccb_delay_ms, 0, __ATOMIC_ACQ_REL);
+
+    if (delay_ms_value == 0) {
+        return;
+    }
+
+    __atomic_store_n(&s_sc2336_sccb_delay_entered, true, __ATOMIC_RELEASE);
+    delay_ms(delay_ms_value);
+}
+
+void sc2336_test_sccb_log_reset(void)
+{
+    s_sc2336_sccb_log_count = 0;
+    s_sc2336_sccb_log_enable = true;
+}
+
+void sc2336_test_sccb_log_stop(void)
+{
+    s_sc2336_sccb_log_enable = false;
+}
+
+unsigned sc2336_test_sccb_log_count(void)
+{
+    return s_sc2336_sccb_log_count;
+}
+
+bool sc2336_test_sccb_log_get(unsigned index, uint16_t *reg, uint8_t *val, bool *is_write)
+{
+    if (index >= s_sc2336_sccb_log_count || !reg || !val || !is_write) {
+        return false;
+    }
+    *reg = s_sc2336_sccb_log[index].reg;
+    *val = s_sc2336_sccb_log[index].val;
+    *is_write = s_sc2336_sccb_log[index].is_write != 0;
+    return true;
+}
+#endif
+
 static esp_err_t sc2336_read(esp_sccb_io_handle_t sccb_handle, uint16_t reg, uint8_t *read_buf)
 {
-    return esp_sccb_transmit_receive_reg_a16v8(sccb_handle, reg, read_buf);
+#if CONFIG_CAMERA_SC2336_TEST_HOOKS
+    sc2336_test_maybe_delay_sccb();
+    if (s_sc2336_fail_exp_reads > 0 &&
+            (reg == SC2336_REG_SHUTTER_TIME_H || reg == SC2336_REG_SHUTTER_TIME_M ||
+             reg == SC2336_REG_SHUTTER_TIME_L)) {
+        s_sc2336_fail_exp_reads--;
+        return ESP_FAIL;
+    }
+    if (s_sc2336_fail_vts_reads > 0 &&
+            (reg == SC2336_REG_TOTAL_HEIGHT_H || reg == SC2336_REG_TOTAL_HEIGHT_L)) {
+        s_sc2336_fail_vts_reads--;
+        return ESP_FAIL;
+    }
+#endif
+    esp_err_t ret = esp_sccb_transmit_receive_reg_a16v8(sccb_handle, reg, read_buf);
+#if CONFIG_CAMERA_SC2336_TEST_HOOKS
+    if (ret == ESP_OK && read_buf) {
+        sc2336_test_sccb_log_push(reg, *read_buf, false);
+    }
+#endif
+    return ret;
 }
 
 static esp_err_t sc2336_write(esp_sccb_io_handle_t sccb_handle, uint16_t reg, uint8_t data)
 {
+#if CONFIG_CAMERA_SC2336_TEST_HOOKS
+    sc2336_test_maybe_delay_sccb();
+    sc2336_test_sccb_log_push(reg, data, true);
+    if (reg == SC2336_REG_TOTAL_HEIGHT_H && s_sc2336_fail_vts_h_writes > 0) {
+        s_sc2336_fail_vts_h_writes--;
+        return ESP_FAIL;
+    }
+    if (reg == SC2336_REG_TOTAL_HEIGHT_L && s_sc2336_fail_vts_l_writes > 0) {
+        s_sc2336_fail_vts_l_writes--;
+        return ESP_FAIL;
+    }
+#endif
     return esp_sccb_transmit_reg_a16v8(sccb_handle, reg, data);
 }
 
@@ -1500,10 +1644,43 @@ static esp_err_t sc2336_set_test_pattern(esp_cam_sensor_device_t *dev, int enabl
 }
 
 /**
+ * Read exposure registers into exposure_val. Caller must hold exposure_mutex.
+ * Success marks the cache known; failure marks it unknown so a later VTS
+ * shorten cannot trust a stale line count.
+ */
+static esp_err_t sc2336_read_exp_val_unlocked(esp_cam_sensor_device_t *dev)
+{
+    esp_err_t ret;
+    struct sc2336_cam *cam_sc2336 = (struct sc2336_cam *)dev->priv;
+    uint8_t exp_h = 0;
+    uint8_t exp_m = 0;
+    uint8_t exp_l = 0;
+
+    ret = sc2336_read(dev->sccb_handle, SC2336_REG_SHUTTER_TIME_H, &exp_h);
+    ret |= sc2336_read(dev->sccb_handle, SC2336_REG_SHUTTER_TIME_M, &exp_m);
+    ret |= sc2336_read(dev->sccb_handle, SC2336_REG_SHUTTER_TIME_L, &exp_l);
+    if (ret != ESP_OK) {
+        cam_sc2336->sc2336_para.exposure_val_known = 0;
+        return ret;
+    }
+    /* Inverse of FETCH_EXP_*: L register stores low nibble in bits[7:4]. */
+    cam_sc2336->sc2336_para.exposure_val =
+        ((uint32_t)(exp_h & 0x0f) << 12) |
+        ((uint32_t)exp_m << 4) |
+        ((uint32_t)(exp_l >> 4) & 0x0f);
+    cam_sc2336->sc2336_para.exposure_val_known = 1;
+    return ESP_OK;
+}
+
+/**
  * @brief Write exposure registers and update exposure_val.
  *
  * Caller must hold exposure_mutex. Clamps to [s_sc2336_exp_min, exposure_max_limit].
  * Does not modify the cached exposure_max; pass the desired limit explicitly.
+ * On a partial write failure, resync exposure_val from hardware so a later
+ * shorten-VTS pre-clamp cannot skip using a stale cache (e.g. M-byte fail /
+ * L-byte ok turns 1245 into 1246 while cache stays 1245). If that readback
+ * also fails, mark exposure_val unknown.
  */
 static esp_err_t sc2336_write_exp_val_unlocked(esp_cam_sensor_device_t *dev, uint32_t u32_val,
         uint32_t exposure_max_limit)
@@ -1525,9 +1702,322 @@ static esp_err_t sc2336_write_exp_val_unlocked(esp_cam_sensor_device_t *dev, uin
                         SC2336_FETCH_EXP_L(value_buf));
     if (ret == ESP_OK) {
         cam_sc2336->sc2336_para.exposure_val = value_buf;
+        cam_sc2336->sc2336_para.exposure_val_known = 1;
+    } else if (sc2336_read_exp_val_unlocked(dev) != ESP_OK) {
+        cam_sc2336->sc2336_para.exposure_val_known = 0;
     }
     ESP_LOGD(TAG, "set exposure 0x%" PRIx32, value_buf);
     return ret;
+}
+
+/**
+ * Cached exposure must be known before a VTS change. If a prior readback
+ * failed, refresh from HW or complete a clamp write to @p fallback_max.
+ * @p fallback_max must fit the VTS window that is currently on the sensor.
+ */
+static esp_err_t sc2336_ensure_exposure_known_unlocked(esp_cam_sensor_device_t *dev,
+        uint32_t fallback_max)
+{
+    struct sc2336_cam *cam_sc2336 = (struct sc2336_cam *)dev->priv;
+
+#if CONFIG_CAMERA_SC2336_TEST_HOOKS
+    if (s_sc2336_force_exposure_unknown) {
+        cam_sc2336->sc2336_para.exposure_val_known = 0;
+    }
+#endif
+    if (cam_sc2336->sc2336_para.exposure_val_known) {
+        return ESP_OK;
+    }
+    if (sc2336_read_exp_val_unlocked(dev) == ESP_OK) {
+        return ESP_OK;
+    }
+    return sc2336_write_exp_val_unlocked(dev, fallback_max, fallback_max);
+}
+
+/**
+ * Ceil VTS for @p fps from the mode line period.
+ * Prefer tline_ns (exposure/CSI contract); fall back to pclk/hts when tline is 0.
+ * Some format rows disagree (e.g. 1080p 1-lane: hts/pclk → ~60 fps math while
+ * tline_ns=33333 and format.fps=25 imply 40 ms).
+ */
+static uint32_t sc2336_vts_from_fps(const esp_cam_sensor_format_t *fmt, uint32_t fps)
+{
+    uint32_t tline_ns;
+    uint32_t pclk;
+    uint32_t hts;
+    uint64_t den;
+
+    if (!fmt || !fmt->isp_info || fps == 0) {
+        return 0;
+    }
+
+    tline_ns = fmt->isp_info->isp_v1_info.tline_ns;
+    if (tline_ns > 0) {
+        return (uint32_t)((1000000000ULL + (uint64_t)tline_ns * fps - 1ULL) /
+                          ((uint64_t)tline_ns * fps));
+    }
+
+    pclk = fmt->isp_info->isp_v1_info.pclk;
+    hts = fmt->isp_info->isp_v1_info.hts;
+    if (pclk == 0 || hts == 0) {
+        return 0;
+    }
+    den = (uint64_t)hts * fps;
+    return (uint32_t)(((uint64_t)pclk + den - 1ULL) / den);
+}
+
+/**
+ * Exposure ceiling at mode full-rate FPS (format.fps), matching set_fps→set_vts:
+ * ceil VTS from timing, never below the format-table VTS, then VTS - OFFSET.
+ * Independent of the current (possibly mixed) VTS window.
+ */
+static uint32_t sc2336_full_max_exposure_val(const esp_cam_sensor_format_t *fmt)
+{
+    uint32_t full_vts;
+    uint32_t format_vts;
+
+    if (!fmt || !fmt->isp_info || fmt->fps == 0) {
+        return 0;
+    }
+
+    full_vts = sc2336_vts_from_fps(fmt, fmt->fps);
+    if (full_vts == 0) {
+        return 0;
+    }
+    format_vts = (uint32_t)fmt->isp_info->isp_v1_info.vts;
+    if (format_vts > 0 && full_vts < format_vts) {
+        full_vts = format_vts;
+    }
+    if (full_vts <= SC2336_EXP_MAX_OFFSET) {
+        return 0;
+    }
+    return full_vts - SC2336_EXP_MAX_OFFSET;
+}
+
+/**
+ * Lowest integer FPS this mode can sustain with VTS <= SC2336_VTS_MAX.
+ * Prefer tline_ns; e.g. 720p RAW8 30fps → 2, not the static 1.
+ */
+static uint32_t sc2336_hw_min_fps(const esp_cam_sensor_format_t *fmt)
+{
+    uint32_t tline_ns;
+    uint32_t pclk;
+    uint32_t hts;
+    uint64_t den;
+    uint32_t fps;
+
+    if (!fmt || !fmt->isp_info || fmt->fps == 0) {
+        return s_sc2336_fps_min;
+    }
+
+    tline_ns = fmt->isp_info->isp_v1_info.tline_ns;
+    if (tline_ns > 0) {
+        fps = (uint32_t)((1000000000ULL + (uint64_t)tline_ns * SC2336_VTS_MAX - 1ULL) /
+                         ((uint64_t)tline_ns * SC2336_VTS_MAX));
+    } else {
+        pclk = fmt->isp_info->isp_v1_info.pclk;
+        hts = fmt->isp_info->isp_v1_info.hts;
+        if (pclk == 0 || hts == 0) {
+            return s_sc2336_fps_min;
+        }
+        den = (uint64_t)hts * SC2336_VTS_MAX;
+        fps = (uint32_t)(((uint64_t)pclk + den - 1ULL) / den);
+    }
+    fps = MAX(fps, (uint32_t)s_sc2336_fps_min);
+    fps = MIN(fps, (uint32_t)fmt->fps);
+    return fps;
+}
+
+/** ceil(1e9 / (tline_ns * vts)) or ceil(pclk / (hts * vts)), clamped to [hw_min, format.fps]. */
+static uint32_t sc2336_fps_from_vts(const esp_cam_sensor_format_t *fmt, uint32_t vts)
+{
+    uint32_t tline_ns;
+    uint32_t pclk;
+    uint32_t hts;
+    uint64_t line_den;
+    uint32_t fps;
+    uint32_t hw_min;
+
+    if (!fmt || !fmt->isp_info || vts == 0) {
+        return s_sc2336_fps_min;
+    }
+
+    hw_min = sc2336_hw_min_fps(fmt);
+    tline_ns = fmt->isp_info->isp_v1_info.tline_ns;
+    if (tline_ns > 0) {
+        fps = (uint32_t)((1000000000ULL + (uint64_t)tline_ns * vts - 1ULL) /
+                         ((uint64_t)tline_ns * vts));
+    } else {
+        pclk = fmt->isp_info->isp_v1_info.pclk;
+        hts = fmt->isp_info->isp_v1_info.hts;
+        if (pclk == 0 || hts == 0) {
+            return s_sc2336_fps_min;
+        }
+        line_den = (uint64_t)hts * vts;
+        fps = (uint32_t)(((uint64_t)pclk + line_den - 1ULL) / line_den);
+    }
+    fps = MIN(fps, (uint32_t)fmt->fps);
+    fps = MAX(fps, hw_min);
+    return fps;
+}
+
+/**
+ * Sensor CSI frame period in microseconds for @p vts.
+ * Prefer tline_ns (matches exposure and format.fps); also take max with
+ * pclk/hts so mismatched rows cannot under-cover the drain wait
+ * (1080p 1-lane: hts/pclk → 17 ms, tline → 40 ms).
+ */
+static uint32_t sc2336_frame_time_us(const esp_cam_sensor_format_t *fmt, uint32_t vts)
+{
+    uint32_t tline_ns;
+    uint64_t pclk;
+    uint64_t hts;
+    uint32_t from_tline = 0;
+    uint32_t from_pclk = 0;
+
+    if (!fmt || !fmt->isp_info || vts == 0) {
+        return 0;
+    }
+
+    tline_ns = fmt->isp_info->isp_v1_info.tline_ns;
+    if (tline_ns > 0) {
+        from_tline = (uint32_t)((vts * (uint64_t)tline_ns + 999ULL) / 1000ULL);
+    }
+
+    pclk = fmt->isp_info->isp_v1_info.pclk;
+    hts = fmt->isp_info->isp_v1_info.hts;
+    if (pclk > 0 && hts > 0) {
+        from_pclk = (uint32_t)((vts * hts * 1000000ULL + pclk - 1) / pclk);
+    }
+
+    return MAX(from_tline, from_pclk);
+}
+
+static void sc2336_set_known_vts_timing(struct sc2336_cam *cam, const esp_cam_sensor_format_t *fmt,
+                                        uint32_t vts, uint32_t exposure_max)
+{
+    cam->sc2336_para.cur_vts = (uint16_t)vts;
+    cam->sc2336_para.exposure_max = exposure_max;
+    cam->sc2336_para.vts_known = 1;
+    cam->sc2336_para.frame_time_us = sc2336_frame_time_us(fmt, vts);
+}
+
+static void sc2336_set_unknown_vts_timing(struct sc2336_cam *cam, const esp_cam_sensor_format_t *fmt)
+{
+    /* Drain uses VTS_MAX period. ESP_CAM_SENSOR_FPS get fails while unknown. */
+    cam->sc2336_para.vts_known = 0;
+    cam->sc2336_para.frame_time_us = sc2336_frame_time_us(fmt, SC2336_VTS_MAX);
+}
+
+/**
+ * Write @p prev_vts back and restore known software timing.
+ * Returns true if HW restore succeeded (software state is known again).
+ */
+static bool sc2336_restore_prev_vts_unlocked(esp_cam_sensor_device_t *dev,
+        uint16_t prev_vts, uint32_t prev_exposure_max)
+{
+    struct sc2336_cam *cam = (struct sc2336_cam *)dev->priv;
+    const esp_cam_sensor_format_t *fmt = dev->cur_format;
+
+    if (sc2336_write(dev->sccb_handle, SC2336_REG_TOTAL_HEIGHT_L, (prev_vts & 0xff)) != ESP_OK ||
+            sc2336_write(dev->sccb_handle, SC2336_REG_TOTAL_HEIGHT_H, (prev_vts >> 8)) != ESP_OK) {
+        return false;
+    }
+    sc2336_set_known_vts_timing(cam, fmt, prev_vts, prev_exposure_max);
+    cam->sc2336_para.cur_fps = (uint16_t)sc2336_fps_from_vts(fmt, prev_vts);
+    /*
+     * A failed reclamp may have partially updated shutter bytes while leaving
+     * exposure_val stale. Prefer HW readback; then clamp if above prev max.
+     * If readback fails, mark unknown and force a complete write to prev max
+     * so the next shorten-VTS cannot skip pre-clamp on a stale cache.
+     */
+    if (sc2336_read_exp_val_unlocked(dev) != ESP_OK) {
+        (void)sc2336_write_exp_val_unlocked(dev, prev_exposure_max, prev_exposure_max);
+    } else if (cam->sc2336_para.exposure_val > prev_exposure_max) {
+        (void)sc2336_write_exp_val_unlocked(dev, prev_exposure_max, prev_exposure_max);
+    }
+    return true;
+}
+
+/**
+ * Adopt mixed/short @p hw_vts only when exposure already fits or a clamp write
+ * succeeds. On clamp failure, restore @p prev_vts (recoverable). If restore
+ * also fails, mark VTS unknown without leaving exposure_max < exposure_val.
+ */
+static void sc2336_adopt_hw_vts_or_recover_unlocked(esp_cam_sensor_device_t *dev,
+        uint32_t hw_vts, uint16_t prev_vts, uint32_t prev_exposure_max)
+{
+    struct sc2336_cam *cam = (struct sc2336_cam *)dev->priv;
+    const esp_cam_sensor_format_t *fmt = dev->cur_format;
+    uint32_t exp_max = hw_vts - SC2336_EXP_MAX_OFFSET;
+
+    if (sc2336_ensure_exposure_known_unlocked(dev, exp_max) != ESP_OK) {
+        if (sc2336_restore_prev_vts_unlocked(dev, prev_vts, prev_exposure_max)) {
+            ESP_LOGW(TAG, "VTS reclamp failed; restored previous VTS=0x%" PRIx16, prev_vts);
+            return;
+        }
+        ESP_LOGW(TAG, "VTS write/readback/restore failed; drain uses VTS_MAX period");
+        sc2336_set_unknown_vts_timing(cam, fmt);
+        return;
+    }
+
+    if (cam->sc2336_para.exposure_val <= exp_max ||
+            sc2336_write_exp_val_unlocked(dev, exp_max, exp_max) == ESP_OK) {
+        sc2336_set_known_vts_timing(cam, fmt, hw_vts, exp_max);
+        cam->sc2336_para.cur_fps = (uint16_t)sc2336_fps_from_vts(fmt, hw_vts);
+        return;
+    }
+
+    if (sc2336_restore_prev_vts_unlocked(dev, prev_vts, prev_exposure_max)) {
+        ESP_LOGW(TAG, "VTS reclamp failed; restored previous VTS=0x%" PRIx16, prev_vts);
+        return;
+    }
+
+    ESP_LOGW(TAG, "VTS write/readback/restore failed; drain uses VTS_MAX period");
+    /* Keep software cur_vts/exposure_max at previous known values; FPS get fails. */
+    sc2336_set_unknown_vts_timing(cam, fmt);
+}
+
+/**
+ * Confirm the live VTS window from hardware. Used when software timing is
+ * unknown so a fallback shutter write cannot exceed the current frame.
+ */
+static esp_err_t sc2336_resync_vts_window_unlocked(esp_cam_sensor_device_t *dev)
+{
+    struct sc2336_cam *cam = (struct sc2336_cam *)dev->priv;
+    const esp_cam_sensor_format_t *fmt = dev->cur_format;
+    uint8_t vts_l = 0;
+    uint8_t vts_h = 0;
+    uint32_t hw_vts;
+
+    if (sc2336_read(dev->sccb_handle, SC2336_REG_TOTAL_HEIGHT_L, &vts_l) != ESP_OK ||
+            sc2336_read(dev->sccb_handle, SC2336_REG_TOTAL_HEIGHT_H, &vts_h) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    hw_vts = ((uint32_t)vts_h << 8) | vts_l;
+    if (hw_vts < SC2336_EXP_MAX_OFFSET) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    sc2336_set_known_vts_timing(cam, fmt, hw_vts, hw_vts - SC2336_EXP_MAX_OFFSET);
+    cam->sc2336_para.cur_fps = (uint16_t)sc2336_fps_from_vts(fmt, hw_vts);
+    return ESP_OK;
+}
+
+/**
+ * Confirm VTS before using exposure_max. Unknown timing first resyncs the live
+ * window; a failed resync stays retryable and must not write the shutter.
+ */
+static esp_err_t sc2336_ensure_vts_known_unlocked(esp_cam_sensor_device_t *dev)
+{
+    struct sc2336_cam *cam = (struct sc2336_cam *)dev->priv;
+
+    if (cam->sc2336_para.vts_known) {
+        return ESP_OK;
+    }
+    if (sc2336_resync_vts_window_unlocked(dev) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
 }
 
 /*
@@ -1536,89 +2026,130 @@ static esp_err_t sc2336_write_exp_val_unlocked(esp_cam_sensor_device_t *dev, uin
  * VTS may increase or decrease, but never below the format default VTS (max fps)
  * or above SC2336_VTS_MAX.
  * When shortening VTS (e.g. raising FPS), clamp exposure to the new max first;
- * if that write fails, do not commit the shorter VTS. exposure_max is updated
- * only after VTS is successfully committed (or resynced from hardware on failure).
+ * if that write fails, do not commit the shorter VTS. exposure_max / cur_fps /
+ * frame_time_us are updated only with the committed or resynced VTS.
+ * When lengthening VTS, a fallback shutter write must stay inside the current
+ * window; the longer ceiling is valid only after the new VTS commits.
  */
-static esp_err_t sc2336_set_vts(esp_cam_sensor_device_t *dev, uint32_t u32_val)
+static esp_err_t sc2336_set_vts_unlocked(esp_cam_sensor_device_t *dev, uint32_t u32_val)
 {
     esp_err_t ret;
+    esp_err_t ret_l;
+    esp_err_t ret_h;
     struct sc2336_cam *cam_sc2336 = (struct sc2336_cam *)dev->priv;
+    uint16_t prev_vts;
+    uint32_t prev_exposure_max;
+    uint32_t safe_exposure_max;
     uint32_t value_buf = MAX(u32_val, dev->cur_format->isp_info->isp_v1_info.vts);
     value_buf = MIN(value_buf, SC2336_VTS_MAX);
     uint32_t new_exposure_max = value_buf - SC2336_EXP_MAX_OFFSET;
 
-    if (pthread_mutex_lock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
-        return ESP_ERR_INVALID_STATE;
+    ret = sc2336_ensure_vts_known_unlocked(dev);
+    if (ret != ESP_OK) {
+        return ret;
     }
 
-    /* Keep exposure <= VTS-6 before committing a shorter VTS. */
-    if (cam_sc2336->sc2336_para.exposure_val > new_exposure_max) {
-        ret = sc2336_write_exp_val_unlocked(dev, new_exposure_max, new_exposure_max);
+    prev_vts = cam_sc2336->sc2336_para.cur_vts;
+    prev_exposure_max = cam_sc2336->sc2336_para.exposure_max;
+    /* Fallback / pre-clamp must fit the window that is still on the sensor. */
+    safe_exposure_max = prev_exposure_max;
+    if (new_exposure_max < safe_exposure_max) {
+        safe_exposure_max = new_exposure_max;
+    }
+
+    /* Refresh a stale cache (failed readback after partial shutter write) before
+     * deciding whether pre-clamp can be skipped. */
+    ret = sc2336_ensure_exposure_known_unlocked(dev, safe_exposure_max);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    /* Keep exposure inside the live window, then inside a shorter target. */
+    if (cam_sc2336->sc2336_para.exposure_val > safe_exposure_max) {
+        ret = sc2336_write_exp_val_unlocked(dev, safe_exposure_max, safe_exposure_max);
         if (ret != ESP_OK) {
-            pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex);
             return ret;
         }
     }
 
-    ret = sc2336_write(dev->sccb_handle,
-                       SC2336_REG_TOTAL_HEIGHT_L,
-                       (value_buf & 0xff));
-    ret |= sc2336_write(dev->sccb_handle,
-                        SC2336_REG_TOTAL_HEIGHT_H,
-                        (value_buf >> 8));
-    if (ret == ESP_OK) {
-        cam_sc2336->sc2336_para.cur_vts = value_buf;
-        cam_sc2336->sc2336_para.exposure_max = new_exposure_max;
+    ret_l = sc2336_write(dev->sccb_handle,
+                         SC2336_REG_TOTAL_HEIGHT_L,
+                         (value_buf & 0xff));
+    ret_h = sc2336_write(dev->sccb_handle,
+                         SC2336_REG_TOTAL_HEIGHT_H,
+                         (value_buf >> 8));
+    if (ret_l == ESP_OK && ret_h == ESP_OK) {
+        sc2336_set_known_vts_timing(cam_sc2336, dev->cur_format, value_buf, new_exposure_max);
+        ret = ESP_OK;
     } else {
-        /* Partial/failed VTS write: resync cache from hardware if possible. */
         uint8_t vts_l = 0;
         uint8_t vts_h = 0;
+
+        ret = (ret_l != ESP_OK) ? ret_l : ret_h;
+        /* Either byte order can leave a shorter mixed VTS; prefer HW readback. */
         if (sc2336_read(dev->sccb_handle, SC2336_REG_TOTAL_HEIGHT_L, &vts_l) == ESP_OK &&
                 sc2336_read(dev->sccb_handle, SC2336_REG_TOTAL_HEIGHT_H, &vts_h) == ESP_OK) {
             uint32_t hw_vts = ((uint32_t)vts_h << 8) | vts_l;
+
             if (hw_vts >= SC2336_EXP_MAX_OFFSET) {
-                cam_sc2336->sc2336_para.cur_vts = hw_vts;
-                cam_sc2336->sc2336_para.exposure_max = hw_vts - SC2336_EXP_MAX_OFFSET;
+                sc2336_adopt_hw_vts_or_recover_unlocked(dev, hw_vts, prev_vts, prev_exposure_max);
+            } else if (!sc2336_restore_prev_vts_unlocked(dev, prev_vts, prev_exposure_max)) {
+                ESP_LOGW(TAG, "VTS write/readback/restore failed; drain uses VTS_MAX period");
+                sc2336_set_unknown_vts_timing(cam_sc2336, dev->cur_format);
             }
+        } else if (!sc2336_restore_prev_vts_unlocked(dev, prev_vts, prev_exposure_max)) {
+            ESP_LOGW(TAG, "VTS write/readback/restore failed; drain uses VTS_MAX period");
+            sc2336_set_unknown_vts_timing(cam_sc2336, dev->cur_format);
         }
-        /* else: leave cur_vts/exposure_max unchanged (never published the new max early). */
     }
 
-    if (pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
-        return ESP_ERR_INVALID_STATE;
-    }
     return ret;
 }
 
 /*
  * Bidirectional FPS adjust via VTS: raise or lower within
- * [s_sc2336_fps_min, cur_format->fps] (format.fps is the mode max).
- *
+ * [hw_min_fps, cur_format->fps] (format.fps is the mode max).
+ * On VTS failure, set_vts already synced timing from readback/restore/unknown.
  */
 static esp_err_t sc2336_set_fps(esp_cam_sensor_device_t *dev, uint32_t u32_val)
 {
     esp_err_t ret;
     struct sc2336_cam *cam_sc2336 = (struct sc2336_cam *)dev->priv;
-    const uint32_t pclk = dev->cur_format->isp_info->isp_v1_info.pclk;
-    const uint32_t hts = dev->cur_format->isp_info->isp_v1_info.hts;
-    uint32_t value_buf = MIN(u32_val, dev->cur_format->fps);
-    value_buf = MAX(value_buf, s_sc2336_fps_min);
-    uint32_t den = hts * value_buf;
-    uint32_t target_vts = (pclk + den - 1) / den;
+    uint32_t hw_min;
+    uint32_t value_buf;
+    uint32_t target_vts;
 
-    ret = sc2336_set_vts(dev, target_vts);
+    if (pthread_mutex_lock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (!dev->cur_format || !dev->cur_format->isp_info) {
+        pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    hw_min = sc2336_hw_min_fps(dev->cur_format);
+    value_buf = MIN(u32_val, dev->cur_format->fps);
+    value_buf = MAX(value_buf, hw_min);
+    target_vts = sc2336_vts_from_fps(dev->cur_format, value_buf);
+    if (target_vts == 0) {
+        pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ret = sc2336_set_vts_unlocked(dev, target_vts);
     if (ret == ESP_OK) {
         if (cam_sc2336->sc2336_para.cur_vts < target_vts) {
-            /* Hit VTS_MAX: report max fps that still commits this VTS. */
-            uint32_t vts = cam_sc2336->sc2336_para.cur_vts;
-            uint32_t fps_nom = (pclk - 1) / (hts * (vts - 1));
-            fps_nom = MIN(fps_nom, (uint32_t)dev->cur_format->fps);
-            fps_nom = MAX(fps_nom, (uint32_t)s_sc2336_fps_min);
-            cam_sc2336->sc2336_para.cur_fps = (uint16_t)fps_nom;
+            cam_sc2336->sc2336_para.cur_fps =
+                (uint16_t)sc2336_fps_from_vts(dev->cur_format, cam_sc2336->sc2336_para.cur_vts);
         } else {
             /* Nominal control value; ceil VTS keeps actual_fps <= request. */
             cam_sc2336->sc2336_para.cur_fps = (uint16_t)value_buf;
         }
+    }
+
+    if (pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
     }
     return ret;
 }
@@ -1688,7 +2219,10 @@ static esp_err_t sc2336_set_exp_val(esp_cam_sensor_device_t *dev, uint32_t u32_v
         return ESP_ERR_INVALID_STATE;
     }
 
-    ret = sc2336_write_exp_val_unlocked(dev, u32_val, cam_sc2336->sc2336_para.exposure_max);
+    ret = sc2336_ensure_vts_known_unlocked(dev);
+    if (ret == ESP_OK) {
+        ret = sc2336_write_exp_val_unlocked(dev, u32_val, cam_sc2336->sc2336_para.exposure_max);
+    }
 
     if (pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
         return ESP_ERR_INVALID_STATE;
@@ -1724,18 +2258,29 @@ static esp_err_t sc2336_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_se
     struct sc2336_cam *cam_sc2336 = (struct sc2336_cam *)dev->priv;
     switch (qdesc->id) {
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
-        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = s_sc2336_exp_min;
-        qdesc->number.maximum = cam_sc2336->sc2336_para.exposure_max; // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
-        qdesc->number.step = 1;
-        qdesc->default_value = dev->cur_format->isp_info->isp_v1_info.exp_def;
-        break;
     case ESP_CAM_SENSOR_EXPOSURE_US:
-        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = MAX(0x01, EXPOSURE_SC2336_TO_V4L2(s_sc2336_exp_min, dev->cur_format)); // The minimum value must be greater than 1
-        qdesc->number.maximum = EXPOSURE_SC2336_TO_V4L2(cam_sc2336->sc2336_para.exposure_max, dev->cur_format); // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
-        qdesc->number.step = MAX(EXPOSURE_SC2336_TO_V4L2(0x01, dev->cur_format), 1);
-        qdesc->default_value = EXPOSURE_SC2336_TO_V4L2((dev->cur_format->isp_info->isp_v1_info.exp_def), dev->cur_format);
+        if (pthread_mutex_lock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        ret = sc2336_ensure_vts_known_unlocked(dev);
+        if (ret != ESP_OK) {
+            pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex);
+            return ret;
+        }
+        if (qdesc->id == ESP_CAM_SENSOR_EXPOSURE_VAL) {
+            qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
+            qdesc->number.minimum = s_sc2336_exp_min;
+            qdesc->number.maximum = cam_sc2336->sc2336_para.exposure_max; // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
+            qdesc->number.step = 1;
+            qdesc->default_value = dev->cur_format->isp_info->isp_v1_info.exp_def;
+        } else {
+            qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
+            qdesc->number.minimum = MAX(0x01, EXPOSURE_SC2336_TO_V4L2(s_sc2336_exp_min, dev->cur_format)); // The minimum value must be greater than 1
+            qdesc->number.maximum = EXPOSURE_SC2336_TO_V4L2(cam_sc2336->sc2336_para.exposure_max, dev->cur_format); // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
+            qdesc->number.step = MAX(EXPOSURE_SC2336_TO_V4L2(0x01, dev->cur_format), 1);
+            qdesc->default_value = EXPOSURE_SC2336_TO_V4L2((dev->cur_format->isp_info->isp_v1_info.exp_def), dev->cur_format);
+        }
+        pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex);
         break;
     case ESP_CAM_SENSOR_GAIN:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_ENUMERATION;
@@ -1756,12 +2301,42 @@ static esp_err_t sc2336_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_se
         qdesc->default_value = 0;
         break;
     case ESP_CAM_SENSOR_FPS:
+        if (!dev->cur_format) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = s_sc2336_fps_min;
+        qdesc->number.minimum = sc2336_hw_min_fps(dev->cur_format);
         qdesc->number.maximum = dev->cur_format->fps;
         qdesc->number.step = 1;
         qdesc->default_value = dev->cur_format->fps;
         break;
+    case ESP_CAM_SENSOR_FRAME_TIME_US:
+        if (!dev->cur_format || !dev->cur_format->isp_info) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
+        qdesc->number.minimum = sc2336_frame_time_us(dev->cur_format,
+                                (uint32_t)dev->cur_format->isp_info->isp_v1_info.vts);
+        qdesc->number.maximum = sc2336_frame_time_us(dev->cur_format, SC2336_VTS_MAX);
+        qdesc->number.step = 1;
+        qdesc->default_value = qdesc->number.minimum;
+        break;
+    case ESP_CAM_SENSOR_FULL_MAX_EXPOSURE_VAL: {
+        uint32_t full_max = sc2336_full_max_exposure_val(dev->cur_format);
+
+        if (full_max == 0) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
+        qdesc->number.minimum = full_max;
+        qdesc->number.maximum = full_max;
+        qdesc->number.step = 1;
+        qdesc->default_value = full_max;
+        break;
+    }
     default: {
         ESP_LOGD(TAG, "id=%"PRIx32" is not supported", qdesc->id);
         ret = ESP_ERR_INVALID_ARG;
@@ -1775,6 +2350,11 @@ static esp_err_t sc2336_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id
 {
     esp_err_t ret = ESP_OK;
     struct sc2336_cam *cam_sc2336 = (struct sc2336_cam *)dev->priv;
+
+    if (pthread_mutex_lock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     switch (id) {
     case ESP_CAM_SENSOR_EXPOSURE_VAL: {
         *(uint32_t *)arg = cam_sc2336->sc2336_para.exposure_val;
@@ -1790,13 +2370,36 @@ static esp_err_t sc2336_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id
         break;
     }
     case ESP_CAM_SENSOR_FPS: {
+        /* Unknown VTS: do not report stale cur_fps as known (G_PARM must fail). */
+        if (!cam_sc2336->sc2336_para.vts_known) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
         *(uint32_t *)arg = cam_sc2336->sc2336_para.cur_fps;
+        break;
+    }
+    case ESP_CAM_SENSOR_FRAME_TIME_US: {
+        *(uint32_t *)arg = cam_sc2336->sc2336_para.frame_time_us;
+        break;
+    }
+    case ESP_CAM_SENSOR_FULL_MAX_EXPOSURE_VAL: {
+        uint32_t full_max = sc2336_full_max_exposure_val(dev->cur_format);
+
+        if (full_max == 0) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        *(uint32_t *)arg = full_max;
         break;
     }
     default: {
         ret = ESP_ERR_NOT_SUPPORTED;
         break;
     }
+    }
+
+    if (pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
     }
     return ret;
 }
@@ -1834,7 +2437,9 @@ static esp_err_t sc2336_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id
             break;
         }
         ret = sc2336_set_exp_val(dev, ori_exp);
-        ret |= sc2336_set_total_gain_val(dev, value->gain_index);
+        if (ret == ESP_OK) {
+            ret = sc2336_set_total_gain_val(dev, value->gain_index);
+        }
         break;
     }
     case ESP_CAM_SENSOR_VFLIP: {
@@ -1910,21 +2515,43 @@ static esp_err_t sc2336_set_format(esp_cam_sensor_device_t *dev, const esp_cam_s
 #endif
     }
 
+    if (pthread_mutex_lock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     ret = sc2336_write_array(dev->sccb_handle, (sc2336_reginfo_t *)format->regs);
 
     if (ret != ESP_OK) {
+        pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex);
         ESP_LOGE(TAG, "Set format regs fail");
         return ESP_CAM_SENSOR_ERR_FAILED_SET_FORMAT;
     }
 
     dev->cur_format = format;
     // init para
-    cam_sc2336->sc2336_para.exposure_val = dev->cur_format->isp_info->isp_v1_info.exp_def;
-    cam_sc2336->sc2336_para.gain_index = dev->cur_format->isp_info->isp_v1_info.gain_def;
-    cam_sc2336->sc2336_para.cur_vts = dev->cur_format->isp_info->isp_v1_info.vts;
-    cam_sc2336->sc2336_para.exposure_max = cam_sc2336->sc2336_para.cur_vts - SC2336_EXP_MAX_OFFSET;
-    cam_sc2336->sc2336_para.cur_fps = dev->cur_format->fps;
+    if (dev->cur_format->isp_info != NULL) {
+        cam_sc2336->sc2336_para.exposure_val = dev->cur_format->isp_info->isp_v1_info.exp_def;
+        cam_sc2336->sc2336_para.exposure_val_known = 1;
+        cam_sc2336->sc2336_para.gain_index = dev->cur_format->isp_info->isp_v1_info.gain_def;
+        cam_sc2336->sc2336_para.cur_vts = dev->cur_format->isp_info->isp_v1_info.vts;
+        cam_sc2336->sc2336_para.exposure_max = cam_sc2336->sc2336_para.cur_vts - SC2336_EXP_MAX_OFFSET;
+        cam_sc2336->sc2336_para.cur_fps = dev->cur_format->fps;
+        sc2336_set_known_vts_timing(cam_sc2336, dev->cur_format, cam_sc2336->sc2336_para.cur_vts,
+                                    cam_sc2336->sc2336_para.exposure_max);
+    } else {
+        cam_sc2336->sc2336_para.exposure_val = 0;
+        cam_sc2336->sc2336_para.exposure_val_known = 0;
+        cam_sc2336->sc2336_para.gain_index = 0;
+        cam_sc2336->sc2336_para.cur_vts = 0;
+        cam_sc2336->sc2336_para.exposure_max = 0;
+        cam_sc2336->sc2336_para.cur_fps = dev->cur_format->fps;
+        cam_sc2336->sc2336_para.vts_known = 0;
+        cam_sc2336->sc2336_para.frame_time_us = 0;
+    }
 
+    if (pthread_mutex_unlock(&cam_sc2336->sc2336_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
     return ret;
 }
 
@@ -2130,10 +2757,13 @@ esp_cam_sensor_device_t *sc2336_detect(esp_cam_sensor_config_t *config)
     /* Init para from default format so query/set before set_format is valid. */
     if (dev->cur_format != NULL && dev->cur_format->isp_info != NULL) {
         cam_sc2336->sc2336_para.exposure_val = dev->cur_format->isp_info->isp_v1_info.exp_def;
+        cam_sc2336->sc2336_para.exposure_val_known = 1;
         cam_sc2336->sc2336_para.gain_index = dev->cur_format->isp_info->isp_v1_info.gain_def;
         cam_sc2336->sc2336_para.cur_vts = dev->cur_format->isp_info->isp_v1_info.vts;
         cam_sc2336->sc2336_para.exposure_max = cam_sc2336->sc2336_para.cur_vts - SC2336_EXP_MAX_OFFSET;
         cam_sc2336->sc2336_para.cur_fps = dev->cur_format->fps;
+        sc2336_set_known_vts_timing(cam_sc2336, dev->cur_format, cam_sc2336->sc2336_para.cur_vts,
+                                    cam_sc2336->sc2336_para.exposure_max);
     }
 
     // Configure sensor power, clock, and SCCB port

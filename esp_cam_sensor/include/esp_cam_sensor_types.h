@@ -146,6 +146,7 @@ typedef enum {
 #define ESP_CAM_SENSOR_XCLK                         ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x02)    /*!< For sensors that require a clock provided by the base board */
 #define ESP_CAM_SENSOR_SENSOR_MODE                  ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x03)    /*!< Night mode, sunshine mode, etc */
 #define ESP_CAM_SENSOR_FPS                          ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x04)    /*!< Frame rate output by the sensor(Frames per second) */
+#define ESP_CAM_SENSOR_FRAME_TIME_US                ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x15)    /*!< One sensor output frame period in microseconds (for stream-off drain) */
 #define ESP_CAM_SENSOR_BRIGHTNESS                   ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x05)
 #define ESP_CAM_SENSOR_CONTRAST                     ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x06)
 #define ESP_CAM_SENSOR_SATURATION                   ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x07)
@@ -187,6 +188,7 @@ typedef enum {
 #define ESP_CAM_SENSOR_AE_FLICKER                   ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_3A, 0x19)  /*!< Anti banding flicker */
 #define ESP_CAM_SENSOR_GROUP_EXP_GAIN               ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_3A, 0x1a)  /*!< Pack a group of (exposure and gain)registers to be effective at a specific time */
 #define ESP_CAM_SENSOR_EXPOSURE_US                  ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_3A, 0x1b)  /*!< Exposure time in us(microseconds) */
+#define ESP_CAM_SENSOR_FULL_MAX_EXPOSURE_VAL        ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_3A, 0x1c)  /*!< Max exposure lines at mode full-rate FPS (independent of current VTS) */
 #define ESP_CAM_SENSOR_AUTO_N_PRESET_WB             ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_3A, 0x20)  /*!< Pre set white balance mode when automatic white balance is not enabled */
 
 /**

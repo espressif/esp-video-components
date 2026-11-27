@@ -49,18 +49,69 @@ menu "Espressif Video Configuration"
             Recommended: Keep enabled during development, consider disabling
             for production builds where performance is critical.
 
+    choice ESP_VIDEO_FPS_CTRL_MODE
+        prompt "VIDIOC_S_PARM / G_PARM frame rate control"
+        default ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP
+        help
+            Choose how VIDIOC_S_PARM / G_PARM change the capture frame rate.
+            A capture device binds to either hardware sensor FPS or software
+            frame skip; there is never a runtime fallback between them on a
+            single device.
+            Default: software frame skip, including when
+            ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER is enabled. Select hardware
+            sensor FPS or auto per-device capability routing when AGC
+            slow-shutter must change the sensor output rate.
+
+        config ESP_VIDEO_FPS_CTRL_HARDWARE
+            bool "Hardware sensor FPS"
+            help
+                Drive the sensor output rate through ESP_CAM_SENSOR_FPS (for
+                example VTS on SC2336 / SC2337P). Select this option explicitly;
+                it is not enabled by the ISP pipeline controller. The sensor
+                must expose that control; otherwise VIDIOC_S_PARM returns
+                ESP_ERR_NOT_SUPPORTED. Values outside the driver's hardware
+                range are rejected. No software frame skip is applied.
+
+        config ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP
+            bool "Software frame skip"
+            help
+                Keep the sensor at the current mode FPS and drop frames in the
+                capture path so the delivered rate divides the mode FPS. The
+                sensor ESP_CAM_SENSOR_FPS control is not written. With the ISP
+                pipeline controller, AGC slow-shutter FPS metadata is ignored
+                and IPA always sees the sensor output rate (mode FPS), not the
+                skipped G_PARM delivery rate.
+
+        config ESP_VIDEO_FPS_CTRL_AUTO
+            bool "Auto per-device (hardware FPS if sensor supports it, else software skip)"
+            help
+                Bind each capture device (MIPI-CSI, DVP, SPI) independently at
+                device creation time by querying ESP_CAM_SENSOR_FPS on its
+                attached sensor. Devices whose sensor exposes ESP_CAM_SENSOR_FPS
+                use hardware sensor FPS (supporting ISP AGC slow-shutter); other
+                devices use software frame skip. Once bound, a device never
+                falls back between hardware FPS and software skip at runtime.
+
+    endchoice
+
     config ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES
         int "Frames to wait after stream off before deleting ISP"
         range 0 16
         default 1
         help
             Sensor stream-off returns after the I2C write. The sensor stays in
-            HS until the current frame ends. Wait this many periods of the active
-            format before the ISP is deleted, so an in-flight frame can finish.
+            HS until the current frame ends. Wait this many periods of the sensor
+            output rate before the ISP is deleted, so an in-flight frame can
+            finish. With hardware FPS control, the period follows
+            ESP_CAM_SENSOR_FPS after VIDIOC_S_PARM. With software frame skip,
+            the sensor still outputs at the mode FPS, so the wait uses that
+            period. The wait rounds milliseconds up to FreeRTOS ticks, adds one
+            tick for first-tick phase, then confirms wall time with esp_timer
+            so a low tick rate (for example 100 Hz) still covers the frame.
 
             One frame covers a stop that takes effect at the end of the current
-            frame. Raise this when exposure stretches the frame past the mode fps.
-            Set this to 0 to skip the wait.
+            frame. Raise this when exposure stretches the frame past the output
+            fps. Set this to 0 to skip the wait.
 
     menuconfig ESP_VIDEO_ENABLE_MIPI_CSI_VIDEO_DEVICE
         bool "Enable MIPI-CSI based Video Device"
@@ -449,6 +500,15 @@ menu "Espressif Video Configuration"
                     Requirements:
                     - Compatible autofocus motor hardware
                     - AF algorithm enabled in IPA configuration
+
+            config ESP_VIDEO_TEST_HOOKS
+                bool "Enable ISP pipeline test hooks (for unit tests only)"
+                default n
+                depends on ESP_VIDEO_FPS_CTRL_HARDWARE || ESP_VIDEO_FPS_CTRL_AUTO
+                help
+                    Compile stall and wait hooks used by POSIX concurrency tests for
+                    hardware VIDIOC_S_PARM and ISP FPS notifications. Keep disabled
+                    in production builds.
         endif
 
         config ESP_VIDEO_DISABLE_ISP_ERROR_INTERRUPT

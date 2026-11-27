@@ -69,7 +69,7 @@ V4L2 命令
    * - ``VIDIOC_S_SELECTION``/``VIDIOC_G_SELECTION``
      - MIPI-CSI 裁剪
    * - ``VIDIOC_S_PARM``/``VIDIOC_G_PARM``
-     - 采集帧间隔；H.264 设备可用于配置/查询 FPS（开流后也可设置）
+     - 采集帧间隔；摄像头设备由 Kconfig ``ESP_VIDEO_FPS_CTRL_MODE`` 选择：``ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP``（默认，启用 ``ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER`` 时也一样）、``ESP_VIDEO_FPS_CTRL_HARDWARE`` 或 ``ESP_VIDEO_FPS_CTRL_AUTO``（按设备实例在创建时根据传感器 ``ESP_CAM_SENSOR_FPS`` 能力独立绑定，无单设备运行时回退）。硬件路径：无该控制时 ``ioctl`` 返回 ``-1``/``ESRCH``，越界时 ``-1``/``EINVAL``；软件跳帧仅接受模式 FPS 约数且不写传感器。H.264 设备可用于配置/查询 FPS（开流后也可设置）
    * - ``VIDIOC_S_SENSOR_FMT``/``VIDIOC_G_SENSOR_FMT``/``VIDIOC_ENUM_SENSOR_FMT``
      - 相机传感器输出格式：设置/获取/枚举
    * - ``VIDIOC_G_MOTOR_FMT``
@@ -989,7 +989,7 @@ M2M 编解码设备须分别对 OUTPUT 与 CAPTURE 调用本命令。USB UVC 在
 
 - 命令（请求代码）：``VIDIOC_S_PARM``/``VIDIOC_G_PARM``
 - 命令参数：``struct v4l2_streamparm``
-- 适用范围：采集设备的帧间隔；H.264 编码器可用 ``timeperframe`` 配置/查询 FPS，且支持在开流后修改编码参数
+- 适用范围：采集设备的帧间隔。摄像头设备上，行为由编译选项 ``ESP_VIDEO_FPS_CTRL_MODE`` 控制，且单个设备绝不在运行时在硬件 FPS 与软件跳帧之间回退。默认：``ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP``，启用 ``ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER`` 时也一样。需要改变传感器输出帧率（例如启用 AGC 慢快门）时须显式选择 ``ESP_VIDEO_FPS_CTRL_HARDWARE`` 或 ``ESP_VIDEO_FPS_CTRL_AUTO``。选 ``ESP_VIDEO_FPS_CTRL_HARDWARE`` 时所有摄像头设备均通过 ``ESP_CAM_SENSOR_FPS`` 改传感器输出帧率（如 SC2336/SC2337P 的 VTS），传感器无该控制时 ``VIDIOC_S_PARM``/``G_PARM`` 的 ``ioctl`` 返回 ``-1`` 且 ``errno=ESRCH``（VFS 映射前驱动状态为 ``ESP_ERR_NOT_SUPPORTED``），请求低于驱动下限或超出上限/步进时返回 ``-1`` 且 ``errno=EINVAL``（驱动状态为 ``ESP_ERR_INVALID_ARG``）；选 ``ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP`` 时传感器保持模式 FPS，仅在采集路径跳帧，且只接受当前模式 FPS 的约数，同时启用 ISP Pipeline Controller 时会忽略 AGC 慢快门的 FPS 元数据；选 ``ESP_VIDEO_FPS_CTRL_AUTO`` 时每个采集设备（MIPI-CSI、DVP、SPI）在创建时独立查询所绑定传感器的 ``ESP_CAM_SENSOR_FPS`` 能力，支持的设备走硬件 FPS 路径，不支持的设备走软件跳帧，绑定后不在运行时回退。H.264 编码器可用 ``timeperframe`` 配置/查询 FPS，且支持在开流后修改编码参数
 
 **字段说明**：
 

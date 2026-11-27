@@ -20,6 +20,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_check.h"
 
@@ -27,7 +28,9 @@
 #include "esp_video_pipeline_isp.h"
 #include "esp_video_ioctl.h"
 #include "esp_video_isp_ioctl.h"
+#include "esp_video.h"
 #include "esp_video_device_internal.h"
+#include "esp_video_device_common.h"
 #include "esp_video_isp_pipeline.h"
 #include "esp_ipa.h"
 #include "esp_cam_sensor.h"
@@ -40,7 +43,7 @@
 #define UNUSED(x)                   (void)(x)
 
 #define TLINE_NS_UNIT               1000
-#define REG_TO_US(reg, isp)         ((reg) * (isp)->sensor_tline_ns / TLINE_NS_UNIT)
+#define REG_TO_US(reg, isp)         ((uint32_t)((uint64_t)(reg) * (uint64_t)(isp)->sensor_tline_ns / TLINE_NS_UNIT))
 
 #if CONFIG_ESP_VIDEO_ENABLE_LED_SUPPORT && CONFIG_ESP_IPA_WL_ALGORITHM
 #define ISP_PIPELINE_CONTROL_WL_LED 1
@@ -54,6 +57,7 @@ typedef struct esp_video_isp {
     esp_ipa_metadata_t metadata;
 
     int cam_fd;
+    struct esp_video *cam_video; /*!< Bound camera; format/FPS notifies from other devices are ignored */
 
     esp_ipa_pipeline_handle_t ipa_pipeline;
 
@@ -95,13 +99,132 @@ typedef struct esp_video_isp {
      * Whether the ISP statistics queue is receiving data by the application layer
      */
     bool isp_stats_queue_is_receiving;
+
+    /** Last consumed per-source hardware FPS counters (VIDIOC_S_PARM). */
+    esp_video_hw_fps_seq_t hw_fps_sync;
+    /** Last consumed sensor-format generation (S_SENSOR_FMT). */
+    uint32_t format_sync_gen;
+    /** Number of ESP_IPA_AGC_S_RESET_SLOW_SHUTTER requests sent by this pipeline. */
+    uint32_t slow_shutter_reset_count;
+
+    /**
+     * Last sensor mode used to resolve full_max_exposure. Resolution / format /
+     * port / mode fps alone are not enough: SC2336 RAW10 1080p@25 1-lane vs
+     * 2-lane share those five fields but differ in pclk/hts (and lane_num).
+     */
+    struct {
+        uint16_t width;
+        uint16_t height;
+        uint8_t format;
+        uint8_t port;
+        uint8_t fps;
+        uint8_t lane_num;   /*!< MIPI data lanes; 0 when not MIPI / unknown */
+        uint8_t valid;
+        uint32_t pclk;      /*!< From isp_info; 0 if absent */
+        uint32_t hts;       /*!< From isp_info; 0 if absent */
+    } sensor_mode;
 } esp_video_isp_t;
+
+typedef enum {
+    ISP_HW_FPS_EVT_APP = 0,    /*!< Application VIDIOC_S_PARM */
+    ISP_HW_FPS_EVT_IPA = 1,    /*!< AGC-requested VIDIOC_S_PARM */
+    ISP_HW_FPS_EVT_STALE = 2,  /*!< Failed S_PARM; timing may have changed */
+} esp_video_isp_hw_fps_evt_t;
 
 static const char *TAG = "ISP";
 static esp_video_isp_t *s_esp_video_isp;
 static _lock_t s_isp_lock;
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+/** ISP task that is inside an AGC VIDIOC_S_PARM; NULL when idle. */
+static void *s_ipa_sparm_task;
+#if CONFIG_ESP_VIDEO_TEST_HOOKS
+static bool s_test_ipa_sparm_stall_armed;
+static bool s_test_ipa_sparm_stall_reached;
+static bool s_test_ipa_sparm_stall_release;
+static bool s_test_hw_fps_publish_stall_armed;
+static bool s_test_hw_fps_publish_stall_reached;
+static bool s_test_hw_fps_publish_stall_release;
+static bool s_test_hw_fps_snapshot_waiting;
+static bool s_test_ipa_hw_write_stall_armed;
+static bool s_test_ipa_hw_write_stall_reached;
+static bool s_test_ipa_hw_write_stall_release;
+#endif
+#endif
+
+static esp_video_device_common_t *isp_cam_common(const esp_video_isp_t *isp)
+{
+    if (!isp || !isp->cam_video) {
+        return NULL;
+    }
+
+    return VIDEO_DEVICE_COMMON(isp->cam_video);
+}
+
+static bool isp_cam_uses_hw_fps(const esp_video_isp_t *isp)
+{
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && ESP_VIDEO_FPS_CTRL_SW_ENABLED
+    esp_video_device_common_t *common = isp_cam_common(isp);
+
+    return common && common->fps_ctrl_mode == ESP_VIDEO_FPS_CTRL_HW_SENSOR;
+#elif ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    UNUSED(isp);
+    return true;
+#else
+    UNUSED(isp);
+    return false;
+#endif
+}
+
+static const esp_ipa_sensor_t *isp_ipa_sensor_view(const esp_video_isp_t *isp, esp_ipa_sensor_t *scratch)
+{
+    if (!isp_cam_uses_hw_fps(isp)) {
+        *scratch = isp->sensor;
+        /* Software frame skip cannot change sensor VTS. Hide FPS from IPA so
+         * slow_shutter stays idle while isp->sensor retains the mode output rate. */
+        scratch->cur_fps = 0;
+        scratch->max_fps = 0;
+        return scratch;
+    }
+    UNUSED(scratch);
+    return &isp->sensor;
+}
+
+static uint32_t isp_cam_format_gen(const esp_video_isp_t *isp)
+{
+    esp_video_device_common_t *common = isp_cam_common(isp);
+
+    if (!common) {
+        return 0;
+    }
+
+    return __atomic_load_n(&common->format_gen, __ATOMIC_ACQUIRE);
+}
+
+static void isp_cam_hw_fps_snapshot(const esp_video_isp_t *isp, esp_video_hw_fps_seq_t *snap)
+{
+    esp_video_device_common_t *common = isp_cam_common(isp);
+
+    if (!common || !isp->cam_video || !isp->cam_video->mutex) {
+        memset(snap, 0, sizeof(*snap));
+        return;
+    }
+
+    /* Copy per-source counters under the camera mutex so snapshots stay
+     * serialized with VIDIOC_S_PARM hardware writes and publishes. */
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && CONFIG_ESP_VIDEO_TEST_HOOKS
+    /* POSIX tests observe this wait without taking s_isp_lock or the camera mutex. */
+    __atomic_store_n(&s_test_hw_fps_snapshot_waiting, true, __ATOMIC_RELEASE);
+#endif
+    xSemaphoreTake(isp->cam_video->mutex, portMAX_DELAY);
+    *snap = common->hw_fps_seq;
+    xSemaphoreGive(isp->cam_video->mutex);
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && CONFIG_ESP_VIDEO_TEST_HOOKS
+    __atomic_store_n(&s_test_hw_fps_snapshot_waiting, false, __ATOMIC_RELEASE);
+#endif
+}
 
 static esp_err_t isp_pipeline_set_statistics_window(esp_video_isp_t *isp, uint32_t target_windows, uint32_t left, uint32_t top, uint32_t width, uint32_t height);
+static esp_err_t refresh_sensor_exposure_and_fps(int fd, esp_video_isp_t *isp, bool apply_default);
 static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_default);
 
 /**
@@ -615,6 +738,11 @@ static void config_exposure_and_gain(esp_video_isp_t *isp, esp_ipa_metadata_t *m
 
         qctrl.id = V4L2_CID_EXPOSURE;
         if (ioctl(isp->cam_fd, VIDIOC_QUERY_EXT_CTRL, &qctrl)) {
+            if (errno == EBUSY) {
+                /* Unknown sensor VTS: skip paired AE update until timing resyncs. */
+                ESP_LOGD(TAG, "exposure window unknown (EBUSY); skipping AE update");
+                return;
+            }
             ESP_LOGE(TAG, "failed to query exposure");
             metadata->flags &= ~IPA_METADATA_FLAGS_ET;
         } else {
@@ -1035,8 +1163,535 @@ static void config_ir_cut(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
 }
 #endif
 
+/**
+ * Fallback VTS ceil when the driver has no FULL_MAX_EXPOSURE control.
+ * Prefer tline_ns, else pclk/hts. Do not use this when the driver publishes
+ * the mode full-rate ceiling — format pclk/hts can disagree with CSI tline.
+ */
+static uint32_t vts_from_timing(uint32_t pclk, uint32_t hts, uint32_t tline_ns, uint32_t fps)
+{
+    uint64_t den;
+
+    if (fps == 0) {
+        return 0;
+    }
+    if (tline_ns > 0) {
+        return (uint32_t)((1000000000ULL + (uint64_t)tline_ns * fps - 1ULL) /
+                          ((uint64_t)tline_ns * fps));
+    }
+    if (pclk == 0 || hts == 0) {
+        return 0;
+    }
+    den = (uint64_t)hts * fps;
+    return (uint32_t)((pclk + den - 1) / den);
+}
+
+static uint8_t sensor_mode_lane_num(const esp_cam_sensor_format_t *fmt)
+{
+    if (!fmt || fmt->port != ESP_CAM_SENSOR_MIPI_CSI) {
+        return 0;
+    }
+    return (uint8_t)fmt->mipi_info.lane_num;
+}
+
+static bool sensor_mode_equal(const esp_video_isp_t *isp, const esp_cam_sensor_format_t *fmt)
+{
+    uint32_t pclk = 0;
+    uint32_t hts = 0;
+
+    if (!isp->sensor_mode.valid || !fmt) {
+        return false;
+    }
+    if (fmt->isp_info) {
+        pclk = (uint32_t)fmt->isp_info->isp_v1_info.pclk;
+        hts = (uint32_t)fmt->isp_info->isp_v1_info.hts;
+    }
+    return isp->sensor_mode.width == fmt->width &&
+           isp->sensor_mode.height == fmt->height &&
+           isp->sensor_mode.format == (uint8_t)fmt->format &&
+           isp->sensor_mode.port == (uint8_t)fmt->port &&
+           isp->sensor_mode.fps == fmt->fps &&
+           isp->sensor_mode.lane_num == sensor_mode_lane_num(fmt) &&
+           isp->sensor_mode.pclk == pclk &&
+           isp->sensor_mode.hts == hts;
+}
+
+static void sensor_mode_store(esp_video_isp_t *isp, const esp_cam_sensor_format_t *fmt)
+{
+    isp->sensor_mode.width = fmt->width;
+    isp->sensor_mode.height = fmt->height;
+    isp->sensor_mode.format = (uint8_t)fmt->format;
+    isp->sensor_mode.port = (uint8_t)fmt->port;
+    isp->sensor_mode.fps = fmt->fps;
+    isp->sensor_mode.lane_num = sensor_mode_lane_num(fmt);
+    isp->sensor_mode.pclk = 0;
+    isp->sensor_mode.hts = 0;
+    if (fmt->isp_info) {
+        isp->sensor_mode.pclk = (uint32_t)fmt->isp_info->isp_v1_info.pclk;
+        isp->sensor_mode.hts = (uint32_t)fmt->isp_info->isp_v1_info.hts;
+    }
+    isp->sensor_mode.valid = 1;
+}
+
+/**
+ * Driver mode full-rate exposure ceiling (independent of current VTS).
+ * Use @p fd: first ISP init calls config_cam_sensor before isp->cam_fd is set.
+ */
+static bool query_driver_full_max_exposure_reg(int fd, uint32_t *full_max_reg)
+{
+    struct v4l2_query_ext_ctrl qctrl = {
+        .id = V4L2_CID_CAMERA_FULL_MAX_EXPOSURE,
+    };
+    struct v4l2_ext_controls controls;
+    struct v4l2_ext_control control;
+
+    if (fd < 0 || !full_max_reg) {
+        return false;
+    }
+    if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl) != 0) {
+        return false;
+    }
+
+    memset(&controls, 0, sizeof(controls));
+    memset(&control, 0, sizeof(control));
+    controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+    controls.count = 1;
+    controls.controls = &control;
+    control.id = V4L2_CID_CAMERA_FULL_MAX_EXPOSURE;
+    if (ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls) != 0 || control.value <= 0) {
+        return false;
+    }
+
+    *full_max_reg = (uint32_t)control.value;
+    return true;
+}
+
+/**
+ * Resolve the full-rate exposure ceiling separately from the current FPS window.
+ * Prefer the driver FULL_MAX_EXPOSURE control (mode full-rate, not current VTS).
+ * Integer G_PARM FPS can equal max_fps after a mixed VTS (SC2336 RAW8 720p
+ * 0x04e3 → 0x04fa, ~29.44 fps reported as 30) while QUERY max is still 1268
+ * lines; the full-rate baseline must stay the driver 1245-line ceiling.
+ * Timing VTS math is only a fallback when that control is absent — never scale a
+ * mixed-VTS QUERY max by cur_fps/max_fps (SC2336 1024x600 0x05e9 → 1004 vs 995).
+ */
+static uint32_t resolve_full_max_exposure_us(esp_video_isp_t *isp, int fd,
+        const esp_cam_sensor_format_t *fmt,
+        int64_t cur_max_reg,
+        uint32_t prev_full_max_us)
+{
+    uint32_t cur_max_us = isp->sensor.max_exposure;
+    uint32_t cur_fps = isp->sensor.cur_fps;
+    uint32_t max_fps = isp->sensor.max_fps;
+    uint32_t driver_full_max_reg = 0;
+
+    if (query_driver_full_max_exposure_reg(fd, &driver_full_max_reg)) {
+        uint32_t driver_full_max_us = REG_TO_US(driver_full_max_reg, isp);
+
+        if (driver_full_max_us > 0) {
+            /* Live QUERY max is the available ceiling. Keep the driver
+             * full-rate baseline even when a mixed window is slightly longer. */
+            if (cur_max_us > 0 && driver_full_max_us > cur_max_us) {
+                return cur_max_us;
+            }
+            return driver_full_max_us;
+        }
+    }
+
+    if (cur_fps == 0 || max_fps == 0 || cur_fps >= max_fps) {
+        return cur_max_us;
+    }
+
+    /* Same mode including timing (pclk/hts/lanes), not max_fps alone. */
+    if (fmt && prev_full_max_us > 0 && sensor_mode_equal(isp, fmt) &&
+            prev_full_max_us <= cur_max_us) {
+        return prev_full_max_us;
+    }
+
+    /* No driver ceiling: last-resort timing estimate for sensors without the CID. */
+    if (fmt && fmt->isp_info && cur_max_reg > 0) {
+        const esp_cam_sensor_isp_info_v1_t *v1 = &fmt->isp_info->isp_v1_info;
+        uint32_t format_vts = (uint32_t)v1->vts;
+        uint32_t pclk = (uint32_t)v1->pclk;
+        uint32_t hts = (uint32_t)v1->hts;
+        uint32_t tline_ns = (uint32_t)v1->tline_ns;
+        uint32_t full_vts = vts_from_timing(pclk, hts, tline_ns, max_fps);
+        uint32_t cur_vts = vts_from_timing(pclk, hts, tline_ns, cur_fps);
+
+        if (full_vts > 0 && cur_vts > 0) {
+            if (format_vts > 0) {
+                if (full_vts < format_vts) {
+                    full_vts = format_vts;
+                }
+                if (cur_vts < format_vts) {
+                    cur_vts = format_vts;
+                }
+            }
+
+            /* Mixed VTS makes QUERY max exceed timing VTS; do not invent offset. */
+            if (cur_vts >= (uint32_t)cur_max_reg) {
+                uint32_t offset = cur_vts - (uint32_t)cur_max_reg;
+
+                if (full_vts > offset) {
+                    return REG_TO_US(full_vts - offset, isp);
+                }
+            }
+        } else if (format_vts > 0) {
+            uint32_t est_cur_vts = (uint32_t)((uint64_t)format_vts * max_fps / cur_fps);
+
+            if (est_cur_vts >= (uint32_t)cur_max_reg) {
+                uint32_t offset = est_cur_vts - (uint32_t)cur_max_reg;
+
+                if (format_vts > offset) {
+                    return REG_TO_US(format_vts - offset, isp);
+                }
+            }
+        }
+    }
+
+    return cur_max_us;
+}
+
+/**
+ * Refresh sensor FPS / exposure from the bound device, then rematch slow shutter
+ * when the format generation or hardware FPS changed. Caller holds s_isp_lock.
+ *
+ * A notify captured for another ISP instance, another camera, or before the
+ * bound camera's format generation, is not applied as a stored FPS. The current
+ * device is read back (format + G_PARM). Init records the seq and the bound
+ * camera's format generation already in effect so a previous ISP's 20 fps
+ * cannot overwrite a new ISP that already read 30 fps.
+ *
+ * Stop-stream format changes keep the existing call order: STREAMOFF, release
+ * buffers, VIDIOC_S_SENSOR_FMT. There is no extra post-STREAMOFF IPA ioctl.
+ *
+ * AGC-requested FPS changes are refreshed by config_fps() and must not rematch
+ * slow shutter: IPA still has to confirm ss_fps_requested and wait ss_settle.
+ * App VIDIOC_S_PARM and format changes do reset. If config_fps() could not
+ * finish the readback, this consume retries it and still skips rematch for
+ * that AGC-owned notify sequence.
+ *
+ * Compare the readback FPS with the value last synced to AGC. STARTED must
+ * consume through this entry before any independent config_cam_sensor()
+ * refresh, otherwise STREAMOFF + S_PARM + STREAMON can update cur_fps first
+ * and skip the rematch.
+ */
+static esp_err_t consume_pending_hw_fps_locked(esp_video_isp_t *isp)
+{
+    esp_video_hw_fps_seq_t snap;
+    uint32_t format_gen;
+    uint32_t prev_fps;
+    bool format_changed;
+    bool ipa_notify;
+    bool app_notify;
+    bool stale_notify;
+
+    if (!isp) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    isp_cam_hw_fps_snapshot(isp, &snap);
+    format_gen = isp_cam_format_gen(isp);
+    ipa_notify = snap.ipa != isp->hw_fps_sync.ipa;
+    app_notify = snap.app != isp->hw_fps_sync.app;
+    stale_notify = snap.stale != isp->hw_fps_sync.stale;
+    format_changed = format_gen != isp->format_sync_gen;
+    if (!ipa_notify && !app_notify && !stale_notify && !format_changed) {
+        return ESP_OK;
+    }
+
+    prev_fps = isp->sensor.cur_fps;
+    if (isp->cam_fd > 0) {
+        esp_err_t refresh_ret = format_changed
+                                ? config_cam_sensor(isp->cam_fd, isp, false)
+                                : refresh_sensor_exposure_and_fps(isp->cam_fd, isp, false);
+        if (refresh_ret != ESP_OK) {
+            ESP_LOGW(TAG, "failed to read back sensor after FPS/format change");
+            return ESP_FAIL;
+        }
+    }
+
+    /* Format changes and app S_PARM commits always rematch (even when
+     * config_fps() already read the merged FPS back). A failed S_PARM (stale)
+     * rematches only if hardware FPS actually drifted. Pure IPA-owned retries
+     * keep slow-shutter confirm/settle intact. */
+    if (format_changed ||
+            app_notify ||
+            (stale_notify && isp->sensor.cur_fps != prev_fps)) {
+        if (isp->ipa_pipeline) {
+            (void)esp_ipa_pipeline_ioctl(isp->ipa_pipeline, ESP_IPA_AGC_S_RESET_SLOW_SHUTTER, NULL);
+            isp->slow_shutter_reset_count++;
+        }
+    }
+
+    isp->hw_fps_sync = snap;
+    isp->format_sync_gen = format_gen;
+    return ESP_OK;
+}
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+static void ipa_sparm_begin(void)
+{
+    __atomic_store_n(&s_ipa_sparm_task, (void *)xTaskGetCurrentTaskHandle(), __ATOMIC_RELEASE);
+}
+
+static void ipa_sparm_end(void)
+{
+    __atomic_store_n(&s_ipa_sparm_task, NULL, __ATOMIC_RELEASE);
+}
+
+static bool ipa_sparm_is_current(void)
+{
+    void *ipa_task = __atomic_load_n(&s_ipa_sparm_task, __ATOMIC_ACQUIRE);
+
+    return ipa_task != NULL && ipa_task == (void *)xTaskGetCurrentTaskHandle();
+}
+#endif
+
+static void hw_fps_pending_publish_locked(struct esp_video *video, esp_video_isp_hw_fps_evt_t evt)
+{
+    esp_video_device_common_t *common;
+
+    if (!video) {
+        return;
+    }
+
+    /* Publish onto the caller-held camera. Binding is checked later under the
+     * ISP lock so this path never reads s_esp_video_isp or a live ISP object. */
+    common = VIDEO_DEVICE_COMMON(video);
+    if (!common) {
+        return;
+    }
+
+    /* Caller holds video->mutex across the sensor write and this publish so
+     * concurrent S_PARM commits stay serialized with ISP snapshots. */
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && CONFIG_ESP_VIDEO_TEST_HOOKS
+    if (__atomic_load_n(&s_test_hw_fps_publish_stall_armed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_test_hw_fps_publish_stall_reached, true, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&s_test_hw_fps_publish_stall_release, __ATOMIC_ACQUIRE)) {
+            vTaskDelay(1);
+        }
+        __atomic_store_n(&s_test_hw_fps_publish_stall_armed, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_test_hw_fps_publish_stall_reached, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_test_hw_fps_publish_stall_release, false, __ATOMIC_RELEASE);
+    }
+#endif
+    switch (evt) {
+    case ISP_HW_FPS_EVT_IPA:
+        common->hw_fps_seq.ipa++;
+        break;
+    case ISP_HW_FPS_EVT_STALE:
+        common->hw_fps_seq.stale++;
+        break;
+    case ISP_HW_FPS_EVT_APP:
+    default:
+        common->hw_fps_seq.app++;
+        break;
+    }
+}
+
+static void hw_fps_pending_publish(struct esp_video *video, esp_video_isp_hw_fps_evt_t evt)
+{
+    if (!video || !video->mutex) {
+        return;
+    }
+
+    xSemaphoreTake(video->mutex, portMAX_DELAY);
+    hw_fps_pending_publish_locked(video, evt);
+    xSemaphoreGive(video->mutex);
+}
+
+void esp_video_isp_pipeline_notify_hw_fps_changed_locked(struct esp_video *video, uint32_t hw_fps)
+{
+    esp_video_isp_hw_fps_evt_t evt = ISP_HW_FPS_EVT_APP;
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    if (ipa_sparm_is_current()) {
+        evt = ISP_HW_FPS_EVT_IPA;
+    }
+#endif
+    if (hw_fps == 0) {
+        return;
+    }
+    hw_fps_pending_publish_locked(video, evt);
+}
+
+void esp_video_isp_pipeline_notify_hw_timing_stale_locked(struct esp_video *video)
+{
+    hw_fps_pending_publish_locked(video, ISP_HW_FPS_EVT_STALE);
+}
+
+void esp_video_isp_pipeline_notify_hw_fps_changed(struct esp_video *video, uint32_t hw_fps)
+{
+    esp_video_isp_hw_fps_evt_t evt = ISP_HW_FPS_EVT_APP;
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    if (ipa_sparm_is_current()) {
+        evt = ISP_HW_FPS_EVT_IPA;
+    }
+#endif
+    if (hw_fps == 0) {
+        return;
+    }
+    hw_fps_pending_publish(video, evt);
+}
+
+void esp_video_isp_pipeline_notify_hw_timing_stale(struct esp_video *video)
+{
+    hw_fps_pending_publish(video, ISP_HW_FPS_EVT_STALE);
+}
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && CONFIG_ESP_VIDEO_TEST_HOOKS
+void esp_video_isp_pipeline_test_stall_after_ipa_hw_write(void)
+{
+    if (!ipa_sparm_is_current() ||
+            !__atomic_load_n(&s_test_ipa_hw_write_stall_armed, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+
+    /* Hold after the AGC sensor write and before IPA publish. The camera mutex
+     * stays held so an app S_PARM cannot commit in that window. */
+    __atomic_store_n(&s_test_ipa_hw_write_stall_reached, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&s_test_ipa_hw_write_stall_release, __ATOMIC_ACQUIRE)) {
+        vTaskDelay(1);
+    }
+    __atomic_store_n(&s_test_ipa_hw_write_stall_armed, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_hw_write_stall_reached, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_hw_write_stall_release, false, __ATOMIC_RELEASE);
+}
+
+static void test_stall_after_ipa_s_parm(void)
+{
+    if (!__atomic_load_n(&s_test_ipa_sparm_stall_armed, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+
+    /* Hold after AGC S_PARM so a test can issue an app S_PARM before readback.
+     * The ISP lock stays held; app S_PARM does not take that lock. */
+    __atomic_store_n(&s_test_ipa_sparm_stall_reached, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&s_test_ipa_sparm_stall_release, __ATOMIC_ACQUIRE)) {
+        vTaskDelay(1);
+    }
+    __atomic_store_n(&s_test_ipa_sparm_stall_armed, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_sparm_stall_reached, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_sparm_stall_release, false, __ATOMIC_RELEASE);
+}
+#endif
+
+void esp_video_isp_pipeline_notify_sensor_format_changed(struct esp_video *video)
+{
+    if (!video) {
+        return;
+    }
+
+    __atomic_fetch_add(&VIDEO_DEVICE_COMMON(video)->format_gen, 1, __ATOMIC_RELEASE);
+}
+
+static void config_fps(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
+{
+    if (!(metadata->flags & IPA_METADATA_FLAGS_FPS)) {
+        return;
+    }
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    if (!isp_cam_uses_hw_fps(isp)) {
+        /* Soft skip S_PARM only changes delivery rate; it must not drive AGC VTS. */
+        ESP_LOGD(TAG, "ignore AGC FPS=%" PRIu32 " under software frame skip", metadata->fps);
+        metadata->flags &= ~IPA_METADATA_FLAGS_FPS;
+        return;
+    }
+
+    struct v4l2_streamparm sparm = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .parm.capture.capability = V4L2_CAP_TIMEPERFRAME,
+        .parm.capture.timeperframe.numerator = 1,
+        .parm.capture.timeperframe.denominator = metadata->fps,
+    };
+
+    if (metadata->fps == 0) {
+        ESP_LOGW(TAG, "ignore invalid FPS metadata");
+        metadata->flags &= ~IPA_METADATA_FLAGS_FPS;
+        return;
+    }
+
+    ipa_sparm_begin();
+    if (ioctl(isp->cam_fd, VIDIOC_S_PARM, &sparm) != 0) {
+        ipa_sparm_end();
+        ESP_LOGE(TAG, "failed to set FPS=%" PRIu32, metadata->fps);
+        metadata->flags &= ~IPA_METADATA_FLAGS_FPS;
+        return;
+    }
+    ipa_sparm_end();
+#if CONFIG_ESP_VIDEO_TEST_HOOKS
+    test_stall_after_ipa_s_parm();
+#endif
+
+    /*
+     * Snapshot the per-source counters before and after reading back the
+     * sensor. If an app S_PARM, failed S_PARM (stale), or format change
+     * intervened, delegate directly to consume_pending_hw_fps_locked() so
+     * slow shutter rematches cleanly without redundant readbacks.
+     */
+    {
+        esp_video_hw_fps_seq_t before;
+        esp_video_hw_fps_seq_t after;
+        uint32_t format_gen;
+
+        isp_cam_hw_fps_snapshot(isp, &before);
+        format_gen = isp_cam_format_gen(isp);
+        if (before.app != isp->hw_fps_sync.app ||
+                before.stale != isp->hw_fps_sync.stale ||
+                format_gen != isp->format_sync_gen) {
+            (void)consume_pending_hw_fps_locked(isp);
+            return;
+        }
+
+        if (isp->cam_fd > 0 && refresh_sensor_exposure_and_fps(isp->cam_fd, isp, false) != ESP_OK) {
+            ESP_LOGE(TAG, "failed to refresh sensor after FPS=%" PRIu32, metadata->fps);
+            /* Leave hw_fps_sync untouched so the next consume retries the
+             * readback without rematching unless app/stale/format changed. */
+            return;
+        }
+
+        isp_cam_hw_fps_snapshot(isp, &after);
+        format_gen = isp_cam_format_gen(isp);
+        if (after.ipa == before.ipa &&
+                after.app == isp->hw_fps_sync.app &&
+                after.stale == isp->hw_fps_sync.stale &&
+                format_gen == isp->format_sync_gen) {
+            isp->hw_fps_sync.ipa = after.ipa;
+        } else {
+            (void)consume_pending_hw_fps_locked(isp);
+        }
+    }
+#else
+    /* Soft skip S_PARM only changes delivery rate; it must not drive AGC VTS. */
+    ESP_LOGD(TAG, "ignore AGC FPS=%" PRIu32 " under software frame skip", metadata->fps);
+    metadata->flags &= ~IPA_METADATA_FLAGS_FPS;
+#endif
+}
+
 static void config_isp_and_camera(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
 {
+    bool fps_down = false;
+    bool fps_up = false;
+
+    if ((metadata->flags & IPA_METADATA_FLAGS_FPS) && !isp_cam_uses_hw_fps(isp)) {
+        ESP_LOGD(TAG, "drop AGC FPS metadata under software frame skip");
+        metadata->flags &= ~IPA_METADATA_FLAGS_FPS;
+    }
+
+    if (metadata->flags & IPA_METADATA_FLAGS_FPS) {
+        if (isp->sensor.cur_fps == 0 || metadata->fps < isp->sensor.cur_fps) {
+            fps_down = true;
+        } else if (metadata->fps > isp->sensor.cur_fps) {
+            fps_up = true;
+        } else {
+            /* Same FPS: still apply to refresh limits if requested. */
+            fps_down = true;
+        }
+    }
+
     config_statistics_region(isp, metadata);
 
     if (!isp->sensor_attr.awb) {
@@ -1061,7 +1716,31 @@ static void config_isp_and_camera(esp_video_isp_t *isp, esp_ipa_metadata_t *meta
     config_dpc(isp, metadata);
 #endif
     config_sensor_ae_target_level(isp, metadata);
+
+    /* Down: FPS first so new max_exposure is available; up: exposure first then FPS. */
+    if (fps_down) {
+        config_fps(isp, metadata);
+        if (!(metadata->flags & IPA_METADATA_FLAGS_FPS) &&
+                (metadata->flags & IPA_METADATA_FLAGS_ET) &&
+                isp->sensor.max_exposure > 0 &&
+                metadata->exposure > isp->sensor.max_exposure) {
+            /* FPS down-shift failed so VTS was not extended: convert ET/GN
+             * together into the current exposure window to preserve total exposure. */
+            if (isp->sensor_attr.gain) {
+                float base_gain = (metadata->flags & IPA_METADATA_FLAGS_GN) ?
+                                  metadata->gain : isp->sensor.cur_gain;
+                float scaled_gain = base_gain * (float)metadata->exposure / (float)isp->sensor.max_exposure;
+
+                metadata->gain = MIN(scaled_gain, isp->sensor.max_gain);
+                metadata->flags |= IPA_METADATA_FLAGS_GN;
+            }
+            metadata->exposure = isp->sensor.max_exposure;
+        }
+    }
     config_exposure_and_gain(isp, metadata);
+    if (fps_up) {
+        config_fps(isp, metadata);
+    }
 #if CONFIG_ESP_VIDEO_ISP_PIPELINE_CONTROL_CAMERA_MOTOR
     config_motor_position(isp, metadata);
 #endif
@@ -1231,12 +1910,25 @@ static void isp_stats_to_queue(esp_video_isp_t *isp, esp_video_isp_stats_t *stat
  */
 static void isp_on_processor_started(esp_video_isp_t *isp)
 {
-    /* Read the exposure and gain already programmed by the application. */
+    esp_err_t sync_ret;
+    esp_err_t ret;
+
+    /*
+     * Consume FPS/format notifies before the STARTED sensor refresh.
+     * An independent config_cam_sensor() would publish the new cur_fps first,
+     * so consume would see prev_fps already equal to the readback and skip
+     * the slow-shutter rematch after STREAMOFF + S_PARM + STREAMON.
+     */
     _lock_acquire(&s_isp_lock);
-    esp_err_t ret = config_cam_sensor(isp->cam_fd, isp, false);
+    sync_ret = consume_pending_hw_fps_locked(isp);
+    /* Read the exposure and gain already programmed by the application. */
+    ret = config_cam_sensor(isp->cam_fd, isp, false);
     isp->sensor_stats_seq = 0;
     _lock_release(&s_isp_lock);
 
+    if (sync_ret != ESP_OK) {
+        ESP_LOGE(TAG, "failed to sync FPS/format notify after ISP start");
+    }
     if (ret == ESP_OK) {
         ESP_LOGD(TAG, "ISP processor started, refresh sensor done");
     } else {
@@ -1278,8 +1970,14 @@ static void isp_task(void *p)
         print_stats_info(&isp->ipa_stats);
 
         _lock_acquire(&s_isp_lock);
+        /* App VIDIOC_S_PARM may have changed VTS since the last frame. */
+        (void)consume_pending_hw_fps_locked(isp);
         isp->metadata.flags = 0;
-        ret = esp_ipa_pipeline_process(isp->ipa_pipeline, &isp->ipa_stats, &isp->sensor, &isp->metadata);
+        {
+            esp_ipa_sensor_t ipa_sensor;
+            ret = esp_ipa_pipeline_process(isp->ipa_pipeline, &isp->ipa_stats,
+                                           isp_ipa_sensor_view(isp, &ipa_sensor), &isp->metadata);
+        }
         if (ret == ESP_OK) {
             config_isp_and_camera(isp, &isp->metadata);
         }
@@ -1290,6 +1988,180 @@ static void isp_task(void *p)
     }
 
     vTaskDelete(NULL);
+}
+
+/**
+ * @brief Refresh sensor exposure window, current exposure, FPS, and full-rate exposure ceiling.
+ *
+ * Used on frequent hardware FPS transitions where sensor format and non-AE
+ * capabilities (gain table, motor, IR LED, stats/group controls) are unchanged,
+ * and reused by config_cam_sensor() for full initialization and format switches.
+ *
+ * @param fd            Camera device file descriptor
+ * @param isp           ISP pipeline object
+ * @param apply_default true: write the control default (pipeline init).
+ *                      false: read the current exposure value.
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_ERR_INVALID_STATE if exposure window is unknown (EBUSY); previous window kept
+ *      - Others if a supported control cannot be read or written
+ */
+static esp_err_t refresh_sensor_exposure_and_fps(int fd, esp_video_isp_t *isp, bool apply_default)
+{
+    esp_err_t ret;
+    struct v4l2_query_ext_ctrl qctrl;
+    struct v4l2_ext_controls controls;
+    struct v4l2_ext_control control[1];
+    esp_cam_sensor_format_t sensor_format = {0};
+    int64_t exposure_max_reg = 0;
+    uint32_t prev_full_max_us = isp->sensor.full_max_exposure;
+    bool have_exposure_limits = false;
+    bool exposure_window_unknown = false;
+
+    qctrl.id = V4L2_CID_EXPOSURE;
+    ret = ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl);
+    if (ret != 0 && errno == EBUSY) {
+        /* Driver VTS is unknown: keep the previous exposure window. Finish
+         * FPS readback, then fail so the caller retries after VTS recovers.
+         * Do not treat this as a missing exposure control. */
+        ESP_LOGW(TAG, "sensor exposure window unknown; keep previous limits until VTS recovers");
+        exposure_window_unknown = true;
+        ret = 0;
+    }
+    if (ret == 0 && !exposure_window_unknown) {
+        bool exposure_value_valid = false;
+
+        memset(&controls, 0, sizeof(controls));
+        memset(control, 0, sizeof(control));
+        controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+        controls.count      = 1;
+        controls.controls   = control;
+        control[0].id       = V4L2_CID_EXPOSURE;
+        if (apply_default) {
+            control[0].value = qctrl.default_value;
+            ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
+            ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set exposure value");
+            exposure_value_valid = true;
+        } else if (ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls) == 0) {
+            exposure_value_valid = true;
+        } else {
+            /* Query success only means the control exists. OV5647 exposes a write-only AE target. */
+            ESP_LOGD(TAG, "V4L2_CID_EXPOSURE value is not readable");
+        }
+
+        ret = ioctl(fd, VIDIOC_G_SENSOR_FMT, &sensor_format);
+        ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to get sensor format");
+        ESP_GOTO_ON_FALSE(sensor_format.isp_info, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "sensor format has no isp_info");
+
+        isp->sensor_tline_ns = sensor_format.isp_info->isp_v1_info.tline_ns;
+        isp->sensor.tline_ns = isp->sensor_tline_ns;
+        isp->sensor.min_exposure = REG_TO_US(qctrl.minimum, isp);
+        isp->sensor.max_exposure = REG_TO_US(qctrl.maximum, isp);
+        isp->sensor.step_exposure = REG_TO_US(qctrl.step, isp);
+        isp->sensor.max_fps = sensor_format.fps;
+        isp->sensor_attr.exposure = 1;
+        exposure_max_reg = qctrl.maximum;
+        have_exposure_limits = true;
+        if (exposure_value_valid) {
+            isp->prev_exposure_val = control[0].value;
+            isp->sensor.cur_exposure = REG_TO_US(control[0].value, isp);
+        }
+
+        ESP_LOGD(TAG, "Exposure time:");
+        ESP_LOGD(TAG, "  tline:   %"PRIu32, isp->sensor_tline_ns);
+        ESP_LOGD(TAG, "  min:     %"PRIi64, qctrl.minimum);
+        ESP_LOGD(TAG, "  max:     %"PRIi64, qctrl.maximum);
+        ESP_LOGD(TAG, "  step:    %"PRIu64, qctrl.step);
+        if (exposure_value_valid) {
+            ESP_LOGD(TAG, "  current: %"PRIi32, control[0].value);
+        }
+    } else if (!exposure_window_unknown) {
+        ESP_LOGD(TAG, "V4L2_CID_EXPOSURE is not supported");
+
+        /**
+         * If the exposure is not supported by the sensor, set the default value to 1 for esp_ipa
+         */
+
+        isp->sensor.cur_exposure = 1;
+        isp->sensor.min_exposure = 1;
+        isp->sensor.max_exposure = 1;
+        isp->sensor.full_max_exposure = 1;
+        isp->sensor.step_exposure = 0;
+        isp->sensor.tline_ns = 0;
+        isp->sensor_attr.exposure = 0;
+    }
+
+    if (isp_cam_uses_hw_fps(isp)) {
+        struct v4l2_streamparm sparm = {
+            .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        };
+        int gparm_ret = ioctl(fd, VIDIOC_G_PARM, &sparm);
+        int gparm_errno = (gparm_ret != 0) ? errno : 0;
+
+        if (gparm_ret == 0 &&
+                (sparm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME) &&
+                sparm.parm.capture.timeperframe.numerator > 0) {
+            isp->sensor.cur_fps = sparm.parm.capture.timeperframe.denominator /
+                                  sparm.parm.capture.timeperframe.numerator;
+            if (isp->sensor.max_fps == 0) {
+                isp->sensor.max_fps = isp->sensor.cur_fps;
+            }
+            ESP_LOGD(TAG, "Sensor FPS: cur=%" PRIu32 " max=%" PRIu32,
+                     isp->sensor.cur_fps, isp->sensor.max_fps);
+        } else if (gparm_errno == ESRCH) {
+            /* Hardware FPS control is not supported; mode FPS is the sensor rate. */
+            if (isp->sensor.max_fps > 0) {
+                isp->sensor.cur_fps = isp->sensor.max_fps;
+                ESP_LOGD(TAG, "Sensor FPS: cur=max=%" PRIu32 " (G_PARM unsupported)",
+                         isp->sensor.max_fps);
+            } else {
+                ESP_LOGD(TAG, "Sensor FPS unknown (max_fps=0); slow_shutter disabled until set");
+            }
+        } else {
+            /* FPS control exists, but VTS timing is unknown. Do not invent max_fps. */
+            isp->sensor.cur_fps = 0;
+            ESP_LOGW(TAG, "Sensor FPS unknown (G_PARM errno=%d); slow_shutter idle until timing recovers",
+                     gparm_errno);
+        }
+    } else {
+        /*
+         * G_PARM reports the skipped delivery rate. IPA needs the sensor CSI
+         * period (mode fps); software skip does not change VTS / exposure.
+         */
+        if (isp->sensor.max_fps == 0) {
+            esp_cam_sensor_format_t fmt_fps = {0};
+
+            if (ioctl(fd, VIDIOC_G_SENSOR_FMT, &fmt_fps) == 0 && fmt_fps.fps > 0) {
+                isp->sensor.max_fps = fmt_fps.fps;
+            }
+        }
+        if (isp->sensor.max_fps > 0) {
+            isp->sensor.cur_fps = isp->sensor.max_fps;
+            ESP_LOGD(TAG, "Sensor FPS: cur=max=%" PRIu32 " (software skip; not G_PARM delivery rate)",
+                     isp->sensor.max_fps);
+        } else {
+            ESP_LOGD(TAG, "Sensor FPS unknown (max_fps=0); slow_shutter disabled until set");
+        }
+    }
+
+    if (have_exposure_limits) {
+        isp->sensor.full_max_exposure = resolve_full_max_exposure_us(isp, fd, &sensor_format,
+                                        exposure_max_reg,
+                                        prev_full_max_us);
+        sensor_mode_store(isp, &sensor_format);
+        ESP_LOGD(TAG, "  full_max: %" PRIu32 " (cur_fps=%" PRIu32 " max_fps=%" PRIu32 ")",
+                 isp->sensor.full_max_exposure, isp->sensor.cur_fps, isp->sensor.max_fps);
+    }
+
+    if (exposure_window_unknown) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    return ESP_OK;
+
+fail_0:
+    return ret;
 }
 
 /**
@@ -1385,63 +2257,13 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         isp->sensor_attr.gain = 0;
     }
 
-    qctrl.id = V4L2_CID_EXPOSURE;
-    ret = ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl);
-    if (ret == 0) {
-        bool exposure_value_valid = false;
+    bool exposure_window_unknown = false;
 
-        memset(&controls, 0, sizeof(controls));
-        memset(control, 0, sizeof(control));
-        controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
-        controls.count      = 1;
-        controls.controls   = control;
-        control[0].id       = V4L2_CID_EXPOSURE;
-        if (apply_default) {
-            control[0].value = qctrl.default_value;
-            ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
-            ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set exposure value");
-            exposure_value_valid = true;
-        } else if (ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls) == 0) {
-            exposure_value_valid = true;
-        } else {
-            /* Query success only means the control exists. OV5647 exposes a write-only AE target. */
-            ESP_LOGD(TAG, "V4L2_CID_EXPOSURE value is not readable");
-        }
-
-        esp_cam_sensor_format_t sensor_format;
-        ret = ioctl(fd, VIDIOC_G_SENSOR_FMT, &sensor_format);
-        ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to get sensor format");
-
-        isp->sensor_tline_ns = sensor_format.isp_info->isp_v1_info.tline_ns;
-        isp->sensor.min_exposure = REG_TO_US(qctrl.minimum, isp);
-        isp->sensor.max_exposure = REG_TO_US(qctrl.maximum, isp);
-        isp->sensor.step_exposure = REG_TO_US(qctrl.step, isp);
-        isp->sensor_attr.exposure = 1;
-        if (exposure_value_valid) {
-            isp->prev_exposure_val = control[0].value;
-            isp->sensor.cur_exposure = REG_TO_US(control[0].value, isp);
-        }
-
-        ESP_LOGD(TAG, "Exposure time:");
-        ESP_LOGD(TAG, "  tline:   %"PRIu32, isp->sensor_tline_ns);
-        ESP_LOGD(TAG, "  min:     %"PRIi64, qctrl.minimum);
-        ESP_LOGD(TAG, "  max:     %"PRIi64, qctrl.maximum);
-        ESP_LOGD(TAG, "  step:    %"PRIu64, qctrl.step);
-        if (exposure_value_valid) {
-            ESP_LOGD(TAG, "  current: %"PRIi32, control[0].value);
-        }
-    } else {
-        ESP_LOGD(TAG, "V4L2_CID_EXPOSURE is not supported");
-
-        /**
-         * If the exposure is not supported by the sensor, set the default value to 1 for esp_ipa
-         */
-
-        isp->sensor.cur_exposure = 1;
-        isp->sensor.min_exposure = 1;
-        isp->sensor.max_exposure = 1;
-        isp->sensor.step_exposure = 0;
-        isp->sensor_attr.exposure = 0;
+    ret = refresh_sensor_exposure_and_fps(fd, isp, apply_default);
+    if (ret == ESP_ERR_INVALID_STATE) {
+        exposure_window_unknown = true;
+    } else if (ret != ESP_OK) {
+        goto fail_0;
     }
 
     qctrl.id = V4L2_CID_CAMERA_STATS;
@@ -1618,6 +2440,10 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         isp->sensor.height = format.fmt.pix.height;
     }
 
+    if (exposure_window_unknown) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     return ESP_OK;
 
 fail_0:
@@ -1636,6 +2462,22 @@ static esp_err_t init_cam_dev(const esp_video_isp_config_t *config, esp_video_is
 
     ret = ioctl(fd, VIDIOC_SET_OWNER, &owner);
     ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to set owner");
+
+    {
+        struct v4l2_capability cap = {0};
+
+        ESP_GOTO_ON_FALSE(ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0, ESP_FAIL, fail_0, TAG,
+                          "failed to query camera capability");
+        isp->cam_video = esp_video_device_get_object((const char *)cap.card);
+        ESP_GOTO_ON_FALSE(isp->cam_video, ESP_ERR_INVALID_STATE, fail_0, TAG,
+                          "failed to bind camera %s", cap.card);
+    }
+
+    /* Snapshot before the initial readback: notifies from a previous instance
+     * are absorbed here, while any S_PARM/S_SENSOR_FMT racing with
+     * config_cam_sensor() stays pending for consume_pending_hw_fps_locked(). */
+    isp_cam_hw_fps_snapshot(isp, &isp->hw_fps_sync);
+    isp->format_sync_gen = isp_cam_format_gen(isp);
 
     ESP_GOTO_ON_ERROR(config_cam_sensor(fd, isp, true), fail_0, TAG, "failed to configure sensor");
 
@@ -1753,6 +2595,22 @@ esp_err_t esp_video_isp_pipeline_init(const esp_video_isp_config_t *config)
         return ESP_ERR_NO_MEM;
     }
 
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    s_ipa_sparm_task = NULL;
+#if CONFIG_ESP_VIDEO_TEST_HOOKS
+    s_test_ipa_sparm_stall_armed = false;
+    s_test_ipa_sparm_stall_reached = false;
+    s_test_ipa_sparm_stall_release = false;
+    s_test_hw_fps_publish_stall_armed = false;
+    s_test_hw_fps_publish_stall_reached = false;
+    s_test_hw_fps_publish_stall_release = false;
+    s_test_hw_fps_snapshot_waiting = false;
+    s_test_ipa_hw_write_stall_armed = false;
+    s_test_ipa_hw_write_stall_reached = false;
+    s_test_ipa_hw_write_stall_release = false;
+#endif
+#endif
+
     ESP_GOTO_ON_ERROR(esp_ipa_pipeline_create(config->ipa_config, &isp->ipa_pipeline),
                       fail_0, TAG, "failed to create IPA pipeline");
 
@@ -1760,9 +2618,16 @@ esp_err_t esp_video_isp_pipeline_init(const esp_video_isp_config_t *config)
     ESP_GOTO_ON_ERROR(init_isp_dev(config, isp), fail_2, TAG, "failed to initialize ISP device");
 
     metadata.flags = 0;
-    ESP_GOTO_ON_ERROR(esp_ipa_pipeline_init(isp->ipa_pipeline, &isp->sensor, &metadata),
-                      fail_3, TAG, "failed to initialize IPA pipeline");
+    {
+        esp_ipa_sensor_t ipa_sensor;
+        ESP_GOTO_ON_ERROR(esp_ipa_pipeline_init(isp->ipa_pipeline,
+                                                isp_ipa_sensor_view(isp, &ipa_sensor), &metadata),
+                          fail_3, TAG, "failed to initialize IPA pipeline");
+    }
     config_isp_and_camera(isp, &metadata);
+
+    /* A format or FPS change during init is read back before the task runs. */
+    (void)consume_pending_hw_fps_locked(isp);
 
     /**
      * If CONFIG_ISP_PIPELINE_CONTROLLER_TASK_STACK_USE_PSRAM is enabled, the ISP controller task stack
@@ -2228,6 +3093,7 @@ esp_err_t esp_video_isp_pipeline_set_agc_max_exposure(uint32_t exposure_us)
     if (s_esp_video_isp) {
         uint32_t value = exposure_us;
 
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
         ret = isp_check_and_align_exposure(s_esp_video_isp, &value);
         if (ret == ESP_OK) {
             ret = esp_ipa_pipeline_ioctl(s_esp_video_isp->ipa_pipeline, ESP_IPA_AGC_S_MAX_EXPOSURE, &value);
@@ -2286,6 +3152,7 @@ esp_err_t esp_video_isp_pipeline_set_agc_min_exposure(uint32_t exposure_us)
     if (s_esp_video_isp) {
         uint32_t value = exposure_us;
 
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
         ret = isp_check_and_align_exposure(s_esp_video_isp, &value);
         if (ret == ESP_OK) {
             ret = esp_ipa_pipeline_ioctl(s_esp_video_isp->ipa_pipeline, ESP_IPA_AGC_S_MIN_EXPOSURE, &value);
@@ -2539,20 +3406,52 @@ esp_err_t esp_video_isp_pipeline_get_agc_meter_target_offset(float *offset)
     return ret;
 }
 
-esp_err_t esp_video_isp_pipeline_get_sensor_ae(esp_video_isp_pipeline_sensor_ae_t *ae)
+esp_err_t esp_video_isp_pipeline_get_sensor_ae_sized(esp_video_isp_pipeline_sensor_ae_t *ae, size_t ae_size)
 {
     esp_err_t ret = ESP_ERR_INVALID_STATE;
 
     ESP_RETURN_ON_FALSE(ae, ESP_ERR_INVALID_ARG, TAG, "ae is NULL");
+    ESP_RETURN_ON_FALSE(ae_size >= ESP_VIDEO_ISP_PIPELINE_SENSOR_AE_SIZE_V260, ESP_ERR_INVALID_ARG, TAG,
+                        "ae_size=%u is smaller than v2.6.0 AE layout", (unsigned)ae_size);
 
     _lock_acquire(&s_isp_lock);
     if (s_esp_video_isp) {
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
         ae->exposure_us = s_esp_video_isp->sensor.cur_exposure;
         ae->min_exposure_us = s_esp_video_isp->sensor.min_exposure;
         ae->max_exposure_us = s_esp_video_isp->sensor.max_exposure;
         ae->gain = s_esp_video_isp->sensor.cur_gain;
         ae->min_gain = s_esp_video_isp->sensor.min_gain;
         ae->max_gain = s_esp_video_isp->sensor.max_gain;
+        if (ae_size >= offsetof(esp_video_isp_pipeline_sensor_ae_t, full_max_exposure_us) +
+                sizeof(ae->full_max_exposure_us)) {
+            ae->full_max_exposure_us = s_esp_video_isp->sensor.full_max_exposure;
+        }
+        ret = ESP_OK;
+    } else {
+        ESP_LOGD(TAG, "ISP controller is not initialized");
+    }
+    _lock_release(&s_isp_lock);
+
+    return ret;
+}
+
+esp_err_t esp_video_isp_pipeline_get_sensor_ae(esp_video_isp_pipeline_sensor_ae_t *ae)
+{
+    /* Keep the v2.6.0 write boundary for binary callers with a 24-byte buffer. */
+    return esp_video_isp_pipeline_get_sensor_ae_sized(ae, ESP_VIDEO_ISP_PIPELINE_SENSOR_AE_SIZE_V260);
+}
+
+esp_err_t esp_video_isp_pipeline_get_sensor_full_max_exposure_us(uint32_t *full_max_exposure_us)
+{
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+
+    ESP_RETURN_ON_FALSE(full_max_exposure_us, ESP_ERR_INVALID_ARG, TAG, "full_max_exposure_us is NULL");
+
+    _lock_acquire(&s_isp_lock);
+    if (s_esp_video_isp) {
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
+        *full_max_exposure_us = s_esp_video_isp->sensor.full_max_exposure;
         ret = ESP_OK;
     } else {
         ESP_LOGD(TAG, "ISP controller is not initialized");
@@ -2690,8 +3589,11 @@ esp_err_t esp_video_isp_pipeline_set_ipa_config(const esp_ipa_config_t *config)
 
     _lock_acquire(&s_isp_lock);
     if (s_esp_video_isp && s_esp_video_isp->ipa_pipeline) {
+        esp_ipa_sensor_t ipa_sensor;
+
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
         ret = esp_ipa_pipeline_set_config(s_esp_video_isp->ipa_pipeline, config,
-                                          &s_esp_video_isp->sensor, &metadata);
+                                          isp_ipa_sensor_view(s_esp_video_isp, &ipa_sensor), &metadata);
         if (ret == ESP_OK) {
             config_isp_and_camera(s_esp_video_isp, &metadata);
             ESP_LOGD(TAG, "switched IPA config description=%s",
@@ -2704,6 +3606,134 @@ esp_err_t esp_video_isp_pipeline_set_ipa_config(const esp_ipa_config_t *config)
 
     return ret;
 }
+
+uint32_t esp_video_isp_pipeline_get_slow_shutter_reset_count(void)
+{
+    uint32_t count = 0;
+
+    _lock_acquire(&s_isp_lock);
+    if (s_esp_video_isp) {
+        count = s_esp_video_isp->slow_shutter_reset_count;
+    }
+    _lock_release(&s_isp_lock);
+    return count;
+}
+
+void esp_video_isp_pipeline_clear_slow_shutter_reset_count(void)
+{
+    _lock_acquire(&s_isp_lock);
+    if (s_esp_video_isp) {
+        s_esp_video_isp->slow_shutter_reset_count = 0;
+    }
+    _lock_release(&s_isp_lock);
+}
+
+uint32_t esp_video_isp_pipeline_get_sensor_cur_fps(void)
+{
+    uint32_t cur_fps = 0;
+
+    _lock_acquire(&s_isp_lock);
+    if (s_esp_video_isp) {
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
+        cur_fps = s_esp_video_isp->sensor.cur_fps;
+    }
+    _lock_release(&s_isp_lock);
+    return cur_fps;
+}
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && CONFIG_ESP_VIDEO_TEST_HOOKS
+void esp_video_isp_pipeline_test_arm_ipa_sparm_stall(void)
+{
+    __atomic_store_n(&s_test_ipa_sparm_stall_release, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_sparm_stall_reached, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_sparm_stall_armed, true, __ATOMIC_RELEASE);
+}
+
+bool esp_video_isp_pipeline_test_wait_ipa_sparm_stall(uint32_t timeout_ms)
+{
+    uint32_t elapsed = 0;
+
+    while (elapsed <= timeout_ms) {
+        if (__atomic_load_n(&s_test_ipa_sparm_stall_reached, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
+        elapsed += 10;
+    }
+    return false;
+}
+
+void esp_video_isp_pipeline_test_release_ipa_sparm_stall(void)
+{
+    __atomic_store_n(&s_test_ipa_sparm_stall_release, true, __ATOMIC_RELEASE);
+}
+
+void esp_video_isp_pipeline_test_arm_hw_fps_publish_stall(void)
+{
+    __atomic_store_n(&s_test_hw_fps_publish_stall_release, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_hw_fps_publish_stall_reached, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_hw_fps_publish_stall_armed, true, __ATOMIC_RELEASE);
+}
+
+bool esp_video_isp_pipeline_test_wait_hw_fps_publish_stall(uint32_t timeout_ms)
+{
+    uint32_t elapsed = 0;
+
+    while (elapsed <= timeout_ms) {
+        if (__atomic_load_n(&s_test_hw_fps_publish_stall_reached, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
+        elapsed += 10;
+    }
+    return false;
+}
+
+void esp_video_isp_pipeline_test_release_hw_fps_publish_stall(void)
+{
+    __atomic_store_n(&s_test_hw_fps_publish_stall_release, true, __ATOMIC_RELEASE);
+}
+
+bool esp_video_isp_pipeline_test_wait_hw_fps_snapshot_waiting(uint32_t timeout_ms)
+{
+    uint32_t elapsed = 0;
+
+    while (elapsed <= timeout_ms) {
+        if (__atomic_load_n(&s_test_hw_fps_snapshot_waiting, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
+        elapsed += 10;
+    }
+    return false;
+}
+
+void esp_video_isp_pipeline_test_arm_ipa_hw_write_stall(void)
+{
+    __atomic_store_n(&s_test_ipa_hw_write_stall_release, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_hw_write_stall_reached, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_test_ipa_hw_write_stall_armed, true, __ATOMIC_RELEASE);
+}
+
+bool esp_video_isp_pipeline_test_wait_ipa_hw_write_stall(uint32_t timeout_ms)
+{
+    uint32_t elapsed = 0;
+
+    while (elapsed <= timeout_ms) {
+        if (__atomic_load_n(&s_test_ipa_hw_write_stall_reached, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
+        elapsed += 10;
+    }
+    return false;
+}
+
+void esp_video_isp_pipeline_test_release_ipa_hw_write_stall(void)
+{
+    __atomic_store_n(&s_test_ipa_hw_write_stall_release, true, __ATOMIC_RELEASE);
+}
+#endif
 
 /**
  * @brief Read the computed IPA state.
@@ -2729,11 +3759,13 @@ esp_err_t esp_video_isp_pipeline_get_ipa_state(esp_ipa_state_t *state)
 
     _lock_acquire(&s_isp_lock);
     if (s_esp_video_isp && s_esp_video_isp->ipa_pipeline) {
+        esp_ipa_sensor_t ipa_sensor;
+
         ESP_LOGD(TAG, "get IPA state, sensor %" PRIu32 "x%" PRIu32 " gain=%0.4f exposure=%" PRIu32,
                  s_esp_video_isp->sensor.width, s_esp_video_isp->sensor.height,
                  s_esp_video_isp->sensor.cur_gain, s_esp_video_isp->sensor.cur_exposure);
         ret = esp_ipa_pipeline_get_state(s_esp_video_isp->ipa_pipeline,
-                                         &s_esp_video_isp->sensor, state);
+                                         isp_ipa_sensor_view(s_esp_video_isp, &ipa_sensor), state);
         if (ret == ESP_OK) {
             ESP_LOGD(TAG, "got IPA state version=%" PRIu32 " config=%" PRIu32
                      " modules=0x%" PRIx32 " %" PRIu32 "x%" PRIu32 " crc=0x%08" PRIx32,
@@ -2785,11 +3817,14 @@ esp_err_t esp_video_isp_pipeline_set_ipa_state(const esp_ipa_state_t *state)
 
     _lock_acquire(&s_isp_lock);
     if (s_esp_video_isp && s_esp_video_isp->ipa_pipeline) {
+        esp_ipa_sensor_t ipa_sensor;
+
+        (void)consume_pending_hw_fps_locked(s_esp_video_isp);
         ESP_LOGD(TAG, "set IPA state version=%" PRIu32 " modules=0x%" PRIx32
                  " %" PRIu32 "x%" PRIu32 " crc=0x%08" PRIx32,
                  state->version, state->modules, state->width, state->height, state->crc32);
         ret = esp_ipa_pipeline_set_state(s_esp_video_isp->ipa_pipeline, state,
-                                         &s_esp_video_isp->sensor, &metadata);
+                                         isp_ipa_sensor_view(s_esp_video_isp, &ipa_sensor), &metadata);
         if (ret == ESP_OK) {
             ESP_LOGD(TAG, "apply IPA metadata flags=0x%" PRIx32 " exposure=%" PRIu32
                      " gain=%0.4f rg=%0.4f bg=%0.4f",
