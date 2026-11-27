@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <sys/param.h>
+#include <pthread.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "driver/gpio.h"
@@ -34,6 +35,9 @@ typedef struct {
     uint32_t exposure_max;
     uint32_t gain_index; // current gain index
     size_t limited_gain_index; // number of valid gain entries (exclusive upper bound)
+    uint16_t cur_vts;    // current vts
+    uint16_t cur_fps;    // current fps
+    pthread_mutex_t exposure_mutex; // Protects exposure_max & exposure register access with VTS update
 
     uint32_t vflip_en : 1;
     uint32_t hmirror_en : 1;
@@ -76,6 +80,7 @@ struct sc2337p_cam {
 
 static const uint32_t s_limited_gain = CONFIG_CAMERA_SC2337P_ABSOLUTE_GAIN_LIMIT;
 static const uint8_t s_sc2337p_exp_min = 0x01;
+static const uint8_t s_sc2337p_fps_min = 0x01;
 static const char *TAG = "sc2337p";
 
 #if CONFIG_CAMERA_SC2337P_ANA_GAIN_PRIORITY
@@ -1170,12 +1175,19 @@ static esp_err_t sc2337p_set_vflip(esp_cam_sensor_device_t *dev, int enable)
     return sc2337p_set_reg_bits(dev->sccb_handle, 0x3221, 5, 2, enable ? 0x03 : 0x00);
 }
 
-static esp_err_t sc2337p_set_exp_val(esp_cam_sensor_device_t *dev, uint32_t u32_val)
+/**
+ * @brief Write exposure registers and update exposure_val.
+ *
+ * Caller must hold exposure_mutex. Clamps to [s_sc2337p_exp_min, exposure_max_limit].
+ * Does not modify the cached exposure_max; pass the desired limit explicitly.
+ */
+static esp_err_t sc2337p_write_exp_val_unlocked(esp_cam_sensor_device_t *dev, uint32_t u32_val,
+        uint32_t exposure_max_limit)
 {
     esp_err_t ret;
     struct sc2337p_cam *cam_sc2337p = (struct sc2337p_cam *)dev->priv;
     uint32_t value_buf = MAX(u32_val, s_sc2337p_exp_min);
-    value_buf = MIN(value_buf, cam_sc2337p->sc2337p_para.exposure_max);
+    value_buf = MIN(value_buf, exposure_max_limit);
 
     ESP_LOGD(TAG, "set exposure 0x%" PRIx32, value_buf);
     /* 4 least significant bits of expsoure are fractional part */
@@ -1190,6 +1202,116 @@ static esp_err_t sc2337p_set_exp_val(esp_cam_sensor_device_t *dev, uint32_t u32_
                          SC2337P_FETCH_EXP_L(value_buf));
     if (ret == ESP_OK) {
         cam_sc2337p->sc2337p_para.exposure_val = value_buf;
+    }
+    return ret;
+}
+
+/*
+ * Notes:
+ * Setting VTS and setting exposure time are mutually exclusive via exposure_mutex.
+ * VTS may increase or decrease, but never below the format default VTS (max fps)
+ * or above SC2337P_VTS_MAX.
+ * When shortening VTS (e.g. raising FPS), clamp exposure to the new max first;
+ * if that write fails, do not commit the shorter VTS. exposure_max is updated
+ * only after VTS is successfully committed (or resynced from hardware on failure).
+ */
+static esp_err_t sc2337p_set_vts(esp_cam_sensor_device_t *dev, uint32_t u32_val)
+{
+    esp_err_t ret;
+    struct sc2337p_cam *cam_sc2337p = (struct sc2337p_cam *)dev->priv;
+    uint32_t value_buf = MAX(u32_val, dev->cur_format->isp_info->isp_v1_info.vts);
+    value_buf = MIN(value_buf, SC2337P_VTS_MAX);
+    uint32_t new_exposure_max = value_buf - SC2337P_EXP_MAX_OFFSET;
+
+    if (pthread_mutex_lock(&cam_sc2337p->sc2337p_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Keep exposure <= VTS-6 before committing a shorter VTS. */
+    if (cam_sc2337p->sc2337p_para.exposure_val > new_exposure_max) {
+        ret = sc2337p_write_exp_val_unlocked(dev, new_exposure_max, new_exposure_max);
+        if (ret != ESP_OK) {
+            pthread_mutex_unlock(&cam_sc2337p->sc2337p_para.exposure_mutex);
+            return ret;
+        }
+    }
+
+    ret = sc2337p_write(dev->sccb_handle,
+                        SC2337P_REG_TOTAL_HEIGHT_L,
+                        (value_buf & 0xff));
+    ret |= sc2337p_write(dev->sccb_handle,
+                         SC2337P_REG_TOTAL_HEIGHT_H,
+                         (value_buf >> 8));
+    if (ret == ESP_OK) {
+        cam_sc2337p->sc2337p_para.cur_vts = value_buf;
+        cam_sc2337p->sc2337p_para.exposure_max = new_exposure_max;
+    } else {
+        /* Partial/failed VTS write: resync cache from hardware if possible. */
+        uint8_t vts_l = 0;
+        uint8_t vts_h = 0;
+        if (sc2337p_read(dev->sccb_handle, SC2337P_REG_TOTAL_HEIGHT_L, &vts_l) == ESP_OK &&
+                sc2337p_read(dev->sccb_handle, SC2337P_REG_TOTAL_HEIGHT_H, &vts_h) == ESP_OK) {
+            uint32_t hw_vts = ((uint32_t)vts_h << 8) | vts_l;
+            if (hw_vts >= SC2337P_EXP_MAX_OFFSET) {
+                cam_sc2337p->sc2337p_para.cur_vts = hw_vts;
+                cam_sc2337p->sc2337p_para.exposure_max = hw_vts - SC2337P_EXP_MAX_OFFSET;
+            }
+        }
+        /* else: leave cur_vts/exposure_max unchanged (never published the new max early). */
+    }
+
+    if (pthread_mutex_unlock(&cam_sc2337p->sc2337p_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ret;
+}
+
+/*
+ * Bidirectional FPS adjust via VTS: raise or lower within
+ * [s_sc2337p_fps_min, cur_format->fps] (format.fps is the mode max).
+ *
+ */
+static esp_err_t sc2337p_set_fps(esp_cam_sensor_device_t *dev, uint32_t u32_val)
+{
+    esp_err_t ret;
+    struct sc2337p_cam *cam_sc2337p = (struct sc2337p_cam *)dev->priv;
+    const uint32_t pclk = dev->cur_format->isp_info->isp_v1_info.pclk;
+    const uint32_t hts = dev->cur_format->isp_info->isp_v1_info.hts;
+    uint32_t value_buf = MIN(u32_val, dev->cur_format->fps);
+    value_buf = MAX(value_buf, s_sc2337p_fps_min);
+    uint32_t den = hts * value_buf;
+    uint32_t target_vts = (pclk + den - 1) / den;
+
+    ret = sc2337p_set_vts(dev, target_vts);
+    if (ret == ESP_OK) {
+        if (cam_sc2337p->sc2337p_para.cur_vts < target_vts) {
+            /* Hit VTS_MAX: report max fps that still commits this VTS. */
+            uint32_t vts = cam_sc2337p->sc2337p_para.cur_vts;
+            uint32_t fps_nom = (pclk - 1) / (hts * (vts - 1));
+            fps_nom = MIN(fps_nom, (uint32_t)dev->cur_format->fps);
+            fps_nom = MAX(fps_nom, (uint32_t)s_sc2337p_fps_min);
+            cam_sc2337p->sc2337p_para.cur_fps = (uint16_t)fps_nom;
+        } else {
+            /* Nominal control value; ceil VTS keeps actual_fps <= request. */
+            cam_sc2337p->sc2337p_para.cur_fps = (uint16_t)value_buf;
+        }
+    }
+    return ret;
+}
+
+static esp_err_t sc2337p_set_exp_val(esp_cam_sensor_device_t *dev, uint32_t u32_val)
+{
+    esp_err_t ret;
+    struct sc2337p_cam *cam_sc2337p = (struct sc2337p_cam *)dev->priv;
+
+    if (pthread_mutex_lock(&cam_sc2337p->sc2337p_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ret = sc2337p_write_exp_val_unlocked(dev, u32_val, cam_sc2337p->sc2337p_para.exposure_max);
+
+    if (pthread_mutex_unlock(&cam_sc2337p->sc2337p_para.exposure_mutex) != 0) {
+        return ESP_ERR_INVALID_STATE;
     }
     return ret;
 }
@@ -1232,14 +1354,14 @@ static esp_err_t sc2337p_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_s
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
         qdesc->number.minimum = s_sc2337p_exp_min;
-        qdesc->number.maximum = dev->cur_format->isp_info->isp_v1_info.vts - SC2337P_EXP_MAX_OFFSET; // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
+        qdesc->number.maximum = cam_sc2337p->sc2337p_para.exposure_max; // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
         qdesc->number.step = 1;
         qdesc->default_value = dev->cur_format->isp_info->isp_v1_info.exp_def;
         break;
     case ESP_CAM_SENSOR_EXPOSURE_US:
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
         qdesc->number.minimum = MAX(0x01, EXPOSURE_SC2337P_TO_V4L2(s_sc2337p_exp_min, dev->cur_format)); // The minimum value must be greater than 1
-        qdesc->number.maximum = EXPOSURE_SC2337P_TO_V4L2((dev->cur_format->isp_info->isp_v1_info.vts - SC2337P_EXP_MAX_OFFSET), dev->cur_format); // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
+        qdesc->number.maximum = EXPOSURE_SC2337P_TO_V4L2(cam_sc2337p->sc2337p_para.exposure_max, dev->cur_format); // max = VTS-6 = height+vblank-6, so when update vblank, exposure_max must be updated
         qdesc->number.step = MAX(EXPOSURE_SC2337P_TO_V4L2(0x01, dev->cur_format), 1);
         qdesc->default_value = EXPOSURE_SC2337P_TO_V4L2((dev->cur_format->isp_info->isp_v1_info.exp_def), dev->cur_format);
         break;
@@ -1260,6 +1382,13 @@ static esp_err_t sc2337p_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_s
         qdesc->number.maximum = 1;
         qdesc->number.step = 1;
         qdesc->default_value = 0;
+        break;
+    case ESP_CAM_SENSOR_FPS:
+        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
+        qdesc->number.minimum = s_sc2337p_fps_min;
+        qdesc->number.maximum = dev->cur_format->fps;
+        qdesc->number.step = 1;
+        qdesc->default_value = dev->cur_format->fps;
         break;
     default: {
         ESP_LOGD(TAG, "id=%"PRIx32" is not supported", qdesc->id);
@@ -1286,6 +1415,10 @@ static esp_err_t sc2337p_get_para_value(esp_cam_sensor_device_t *dev, uint32_t i
     case ESP_CAM_SENSOR_EXPOSURE_US: {
         uint32_t val = cam_sc2337p->sc2337p_para.exposure_val;
         *(uint32_t *)arg = EXPOSURE_SC2337P_TO_V4L2(val, dev->cur_format);
+        break;
+    }
+    case ESP_CAM_SENSOR_FPS: {
+        *(uint32_t *)arg = cam_sc2337p->sc2337p_para.cur_fps;
         break;
     }
     default: {
@@ -1342,6 +1475,11 @@ static esp_err_t sc2337p_set_para_value(esp_cam_sensor_device_t *dev, uint32_t i
         ret = sc2337p_set_mirror(dev, *value);
         break;
     }
+    case ESP_CAM_SENSOR_FPS: {
+        uint32_t u32_val = *(uint32_t *)arg;
+        ret = sc2337p_set_fps(dev, u32_val);
+        break;
+    }
     default: {
         ESP_LOGE(TAG, "set id=%" PRIx32 " is not supported", id);
         ret = ESP_ERR_INVALID_ARG;
@@ -1393,7 +1531,9 @@ static esp_err_t sc2337p_set_format(esp_cam_sensor_device_t *dev, const esp_cam_
     // init para
     cam_sc2337p->sc2337p_para.exposure_val = dev->cur_format->isp_info->isp_v1_info.exp_def;
     cam_sc2337p->sc2337p_para.gain_index = dev->cur_format->isp_info->isp_v1_info.gain_def;
-    cam_sc2337p->sc2337p_para.exposure_max = dev->cur_format->isp_info->isp_v1_info.vts - SC2337P_EXP_MAX_OFFSET;
+    cam_sc2337p->sc2337p_para.cur_vts = dev->cur_format->isp_info->isp_v1_info.vts;
+    cam_sc2337p->sc2337p_para.exposure_max = cam_sc2337p->sc2337p_para.cur_vts - SC2337P_EXP_MAX_OFFSET;
+    cam_sc2337p->sc2337p_para.cur_fps = dev->cur_format->fps;
 
     return ret;
 }
@@ -1511,6 +1651,8 @@ static esp_err_t sc2337p_delete(esp_cam_sensor_device_t *dev)
     ESP_LOGD(TAG, "del sc2337p (%p)", dev);
     if (dev) {
         if (dev->priv) {
+            struct sc2337p_cam *cam_sc2337p = (struct sc2337p_cam *)dev->priv;
+            pthread_mutex_destroy(&cam_sc2337p->sc2337p_para.exposure_mutex);
             free(dev->priv);
             dev->priv = NULL;
         }
@@ -1554,6 +1696,13 @@ esp_cam_sensor_device_t *sc2337p_detect(esp_cam_sensor_config_t *config)
         return NULL;
     }
 
+    if (pthread_mutex_init(&cam_sc2337p->sc2337p_para.exposure_mutex, NULL) != 0) {
+        ESP_LOGE(TAG, "failed to init exposure mutex");
+        free(cam_sc2337p);
+        free(dev);
+        return NULL;
+    }
+
     dev->name = (char *)SC2337P_SENSOR_NAME;
     dev->sccb_handle = config->sccb_handle;
     dev->xclk_pin = config->xclk_pin;
@@ -1571,6 +1720,12 @@ esp_cam_sensor_device_t *sc2337p_detect(esp_cam_sensor_config_t *config)
         }
     }
     dev->cur_format = &sc2337p_format_info_mipi[get_sc2337p_mipi_actual_format_index()];
+    /* Init para from default format so query/set before set_format is valid. */
+    cam_sc2337p->sc2337p_para.exposure_val = dev->cur_format->isp_info->isp_v1_info.exp_def;
+    cam_sc2337p->sc2337p_para.gain_index = dev->cur_format->isp_info->isp_v1_info.gain_def;
+    cam_sc2337p->sc2337p_para.cur_vts = dev->cur_format->isp_info->isp_v1_info.vts;
+    cam_sc2337p->sc2337p_para.exposure_max = cam_sc2337p->sc2337p_para.cur_vts - SC2337P_EXP_MAX_OFFSET;
+    cam_sc2337p->sc2337p_para.cur_fps = dev->cur_format->fps;
 
     // Configure sensor power, clock, and SCCB port
     if (sc2337p_power_on(dev) != ESP_OK) {
@@ -1591,6 +1746,7 @@ esp_cam_sensor_device_t *sc2337p_detect(esp_cam_sensor_config_t *config)
 
 err_free_handler:
     sc2337p_power_off(dev);
+    pthread_mutex_destroy(&cam_sc2337p->sc2337p_para.exposure_mutex);
     free(dev->priv);
     free(dev);
 
