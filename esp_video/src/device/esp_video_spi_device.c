@@ -124,7 +124,8 @@ static esp_err_t spi_video_reprocess(esp_video_device_common_t *common, uint8_t 
     return esp_cam_spi_decode_frame(common->cam_ctrl_handle, src, src_size, dst, dst_size, (uint32_t *)dst_out_size);
 }
 
-static const esp_video_device_intf_t s_spi_device_intf = {
+/* Read by the camera ISRs (common->intf), which may run while the flash is written */
+static const DRAM_ATTR esp_video_device_intf_t s_spi_device_intf = {
     .start_init_config = spi_start_init_config,
     .start            = spi_video_start,
     .check_set_format = spi_check_set_format,

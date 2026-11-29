@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Fixed a hang or crash on a flash write (NVS, OTA) while a MIPI-CSI, DVP or SPI camera streams with `CONFIG_CAM_CTLR_*_ISR_CACHE_SAFE`: the camera ISRs read the device interface table from flash and the video buffer bookkeeping from PSRAM, both unreadable while the flash is written. Both are now in internal RAM; frame buffers keep their requested memory
 - Automatically refreshed sensor configuration parameters in the ISP pipeline controller after MIPI-CSI stream on
 - Supported `esp_video_isp_pipeline_deinit()` and `esp_video_isp_pipeline_init()` while the application keeps the camera device open. Capture format and buffers stay valid, so streaming can continue across the restart
 - Added `examples/manual_exp_gain` to preview on a MIPI DSI panel through `esp_board_manager` and set exposure/gain from the serial console with AGC off
