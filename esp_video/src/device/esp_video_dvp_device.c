@@ -244,6 +244,12 @@ static esp_err_t dvp_video_start(esp_video_device_common_t *common, esp_cam_ctlr
     }
 
     if (need_swap_byte) {
+#if CONFIG_ESP_VIDEO_ENABLE_SWAP_BYTE_BITSCRAMBLER && CONFIG_CAM_CTLR_DVP_CAM_ISR_CACHE_SAFE
+#if !CONFIG_BITSCRAMBLER_CTRL_FUNC_IN_IRAM || !CONFIG_BITSCRAMBLER_OBJ_CACHE_SAFE
+        ESP_LOGE(TAG, "swap runs while flash is not readable");
+        return ESP_ERR_NOT_SUPPORTED;
+#endif
+#endif
         dvp_video->swap_byte = esp_video_swap_byte_create();
         ESP_RETURN_ON_FALSE(dvp_video->swap_byte, ESP_FAIL, TAG, "failed to create swap byte");
         ret = esp_video_swap_byte_start(dvp_video->swap_byte);
@@ -320,7 +326,8 @@ static esp_err_t dvp_video_start(esp_video_device_common_t *common, esp_cam_ctlr
     return ESP_OK;
 }
 
-static const esp_video_device_intf_t s_dvp_device_intf = {
+/* Read by the camera ISRs (common->intf), which may run while the flash is written */
+static const DRAM_ATTR esp_video_device_intf_t s_dvp_device_intf = {
 #if ESP_VIDEO_DVP_DEVICE_CONV_FORMAT
     .commit_init_config = dvp_commit_init_config,
 #endif

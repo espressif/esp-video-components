@@ -592,7 +592,8 @@ static esp_err_t csi_video_unsubscribe_event(esp_video_device_common_t *common, 
     return ESP_OK;
 }
 #endif
-static const esp_video_device_intf_t s_csi_device_intf = {
+/* Read by the camera ISRs (common->intf), which may run while the flash is written */
+static const DRAM_ATTR esp_video_device_intf_t s_csi_device_intf = {
     .init              = csi_video_init,
     .start_init_config = csi_start_init_config,
     .commit_init_config = csi_commit_init_config,
