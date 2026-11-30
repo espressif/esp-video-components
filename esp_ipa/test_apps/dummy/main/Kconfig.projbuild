@@ -1,0 +1,6 @@
+menu "Example Configuration"
+
+    config ESP_IPA_CUSTOMIZED
+        bool
+        default y
+endmenu

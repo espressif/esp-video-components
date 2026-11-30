@@ -523,6 +523,17 @@ typedef struct esp_ipa_acc_sat {
 } esp_ipa_acc_sat_t;
 
 /**
+ * @brief Luma and saturation mapping data.
+ *
+ * Rows are ordered by increasing luma. The nearest row is used while luma is
+ * at or below the last row. A higher luma uses the color temperature table.
+ */
+typedef struct esp_ipa_acc_sat_luma {
+    float luma;                                 /*!< Environment luma */
+    uint32_t saturation;                        /*!< Saturation for this luma */
+} esp_ipa_acc_sat_luma_t;
+
+/**
  * @brief Color temperature and color correction matrix mapping data for auto color correction algorithm
  */
 typedef struct esp_ipa_acc_ccm_unit {
@@ -789,6 +800,8 @@ typedef struct esp_ipa_awb_zone {
     float rg_max;                               /*!< Inclusive upper bound on R/G */
     float bg_min;                               /*!< Inclusive lower bound on B/G */
     float bg_max;                               /*!< Inclusive upper bound on B/G */
+    uint32_t leave_count;                       /*!< Hits another zone must accumulate before this zone can be left. Both 0 keep the previous count comparison. Each of the 7 zone types has one pair; the first enabled entry of that type supplies it */
+    uint32_t enter_count;                       /*!< Hits this zone must accumulate before it can become current. Both 0 keep the previous count comparison. Each of the 7 zone types has one pair; the first enabled entry of that type supplies it */
     bool  enabled;                              /*!< If false this zone is skipped entirely */
 } esp_ipa_awb_zone_t;
 
@@ -891,6 +904,7 @@ typedef struct esp_ipa_awb_config {
     float outlier_bg;                           /*!< Per-cell outlier gate: reject sub-window when |bg_c - prev_bg| > this; <=0 disables */
     float zone_hysteresis_ratio;                /*!< Zone-switch hysteresis: new winning zone accepted only when its IIR weight >= prev_zone_iir * this ratio; <=0 disables, 1.0 = equal, >1 = sticky */
     uint32_t zone_switch_count;                 /*!< Zone-switch debounce: candidate zone must repeat this many frames before replacing previous zone; <=1 disables */
+    float zone_switch_count_ratio;              /*!< Ref-box count ratio required to leave the current zone. The new box must reach home_count * ratio. <=0 uses 1.5 */
     uint32_t type_counter_max;                  /*!< Type-switch counter ceiling; reaching it clears other type counters and keeps this type at half ceiling */
 
     /* Configuration parameters used in model_3 (fixed CT) */
@@ -939,8 +953,11 @@ typedef struct esp_ipa_acc_blc_config {
  * @brief Auto color correct algorithm configuration
  */
 typedef struct esp_ipa_acc_config {
-    const esp_ipa_acc_sat_t *sat_table;         /*!< Saturation and gain mapping table */
-    uint32_t sat_table_size;                    /*!< Saturation and gain mapping table size */
+    const esp_ipa_acc_sat_t *sat_table;         /*!< Saturation and color temperature mapping table */
+    uint32_t sat_table_size;                    /*!< Saturation and color temperature mapping table size */
+    const char *sat_luma_env;                   /*!< Luma variable for sat_luma_table. NULL disables it */
+    const esp_ipa_acc_sat_luma_t *sat_luma_table; /*!< Luma and saturation mapping table */
+    uint32_t sat_luma_table_size;               /*!< Luma and saturation mapping table size */
 
     const esp_ipa_acc_ccm_config_t *ccm;        /*!< Auto color correct matrix configuration */
 
@@ -1199,6 +1216,30 @@ typedef struct esp_ipa_af_window_weight {
 } esp_ipa_af_window_weight_t;
 
 /**
+ * @brief Night LSC table.
+ *
+ * Day keeps `acc.lsc`. This table replaces it while `ir_enable` is set.
+ * `disable_gain` <= 0 does not turn LSC off by gain. `disable_gain` is applied
+ * first. The four gain arrays are used only while LSC stays on.
+ * Each `isp_lsc_gain_t.val` is 8.8 fixed point: 256 is gain 1.0.
+ * JSON `scale` is applied when the table is generated: `1 + (gain - 1) * scale`.
+ * Omitting `scale` keeps the table. `scale` 0 stores a flat 1.0 table.
+ * `width` and `height` are the picture size this table was calibrated for.
+ * The array length must be the LSC grid for that size. Another picture size
+ * does not publish this table.
+ */
+typedef struct esp_ipa_ir_lsc {
+    float disable_gain;                         /*!< Turn LSC off when sensor gain is at least this value */
+    uint32_t width;                             /*!< Calibrated picture width */
+    uint32_t height;                            /*!< Calibrated picture height */
+    const isp_lsc_gain_t *gain_r;               /*!< Night LSC gain array for R */
+    const isp_lsc_gain_t *gain_gr;              /*!< Night LSC gain array for GR */
+    const isp_lsc_gain_t *gain_gb;              /*!< Night LSC gain array for GB */
+    const isp_lsc_gain_t *gain_b;               /*!< Night LSC gain array for B */
+    uint32_t lsc_gain_array_size;               /*!< Entries in each night gain array */
+} esp_ipa_ir_lsc_t;
+
+/**
  * @brief IR model 0 configuration.
  *
  * Day compares environment luma with day_luma_threshold.
@@ -1208,7 +1249,7 @@ typedef struct esp_ipa_ir_model0_config {
     const char *luma_env;                       /*!< Environment luma variable. Missing variable means this frame has no luma */
 
     float day_luma_threshold;                   /*!< Day environment luma threshold; bright when luma is greater */
-    uint32_t day_switch_night_time_us;          /*!< Transition time from day to night, microseconds */
+    uint32_t day_switch_night_time_us;          /*!< Wait after night color, saturation and IR-CUT are published, before night-leave timing starts, microseconds */
     uint32_t day_keep_time_us;                  /*!< Dark must hold this long before leaving day, microseconds */
 
     float night_ir_factor;                      /*!< Multiply environment luma at night */
@@ -1220,6 +1261,13 @@ typedef struct esp_ipa_ir_model0_config {
     esp_ipa_ccm_t night_ccm;                    /*!< CCM written when the switch to night starts */
     float night_red_gain;                       /*!< Red gain written when the switch to night starts */
     float night_blue_gain;                      /*!< Blue gain written when the switch to night starts */
+
+    const esp_ipa_denoising_bf_t *night_bf;     /*!< Night Bayer filter. NULL keeps ADN */
+    const esp_ipa_demosaic_t *night_demosaic;   /*!< Night demosaic. NULL keeps ADN */
+    const esp_ipa_sharpen_t *night_sharpen;     /*!< Night sharpen. NULL keeps AEN */
+    const esp_ipa_gamma_t *night_gamma;         /*!< Night gamma. NULL keeps AEN */
+    const uint32_t *night_contrast;             /*!< Night contrast, 128 is 1.0. NULL keeps AEN */
+    const esp_ipa_ir_lsc_t *night_lsc;          /*!< Night LSC table. NULL keeps ACC LSC */
 
     bool enable_log;                            /*!< Enable IR algorithm log */
 } esp_ipa_ir_model0_config_t;
@@ -1272,6 +1320,8 @@ typedef struct esp_ipa_ops {
                                                                4: ACC,
                                                                5: IAN,
                                                                6: WL,
+                                                               7: ADN,
+                                                               8: AEN,
                                                                others: reserved */
 
     /**

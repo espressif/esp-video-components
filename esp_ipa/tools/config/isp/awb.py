@@ -58,6 +58,10 @@ def awb_init_default(name, obj):
         obj.zone_hysteresis_ratio = 0.0
     if not hasattr(obj, 'zone_switch_count'):
         obj.zone_switch_count = 0
+    if not hasattr(obj, 'zone_switch_count_ratio'):
+        obj.zone_switch_count_ratio = 1.5
+    elif float(obj.zone_switch_count_ratio) <= 0:
+        raise fatal_error('AWB zone_switch_count_ratio must be > 0')
     if not hasattr(obj, 'type_counter_max'):
         obj.type_counter_max = 20000
 
@@ -149,10 +153,53 @@ def _awb_collect_smooth_weights(obj):
                 prev_w = c.prev_w
     return float(new_w), float(prev_w)
 
+def _awb_zone_count(zone, key):
+    """Zone leave/enter count. Missing or <=0 stays 0 so both 0 keep the previous relative switch."""
+    if not hasattr(zone, key):
+        return 0
+    val = int(getattr(zone, key))
+    return val if val > 0 else 0
+
+def _awb_zone_type_key(val):
+    """Identity used to compare repeated zone entries, including string and enum index."""
+    if isinstance(val, str):
+        key = val.strip().lower()
+        if key not in _ZONE_TYPE_C:
+            raise fatal_error(
+                f'AWB zone type "{val}" is not recognised; expected one of {list(_ZONE_TYPE_C.keys())}')
+        return key
+    if isinstance(val, int) and not isinstance(val, bool):
+        names = list(_ZONE_TYPE_C)
+        if 0 <= val < len(names):
+            return names[val]
+    return _awb_zone_type_to_c(val)
+
+def _awb_reject_conflicting_zone_counts(name, zones):
+    """Each zone type has one leave/enter pair. Runtime reads the first enabled entry."""
+    seen = {}
+    for idx, z in enumerate(zones):
+        if not hasattr(z, 'type') or not getattr(z, 'enabled', True):
+            continue
+        ztype = _awb_zone_type_key(z.type)
+        leave_count = _awb_zone_count(z, 'leave_count')
+        enter_count = _awb_zone_count(z, 'enter_count')
+        prev = seen.get(ztype)
+        if prev is None:
+            seen[ztype] = (idx, leave_count, enter_count)
+            continue
+        prev_idx, prev_leave, prev_enter = prev
+        if leave_count != prev_leave or enter_count != prev_enter:
+            raise fatal_error(
+                f'AWB zone #{idx} in {name} repeats type "{z.type}" with '
+                f'leave_count {leave_count} and enter_count {enter_count}; '
+                f'zone #{prev_idx} already set leave_count {prev_leave} and '
+                f'enter_count {prev_enter}. Each zone type has one pair of counts')
+
 def _awb_render_zones(name, zones):
     """Render the zones C array literal + table variable. Returns (decl_text, ptr_expr, count)."""
     if not zones:
         return '', 'NULL', 0
+    _awb_reject_conflicting_zone_counts(name, zones)
     items = []
     for idx, z in enumerate(zones):
         if not hasattr(z, 'type'):
@@ -163,10 +210,13 @@ def _awb_render_zones(name, zones):
         if not (hasattr(z, 'bg') and hasattr(z.bg, 'min') and hasattr(z.bg, 'max')):
             raise fatal_error(f'AWB zone #{idx} in {name} missing bg.min/max')
         enabled = getattr(z, 'enabled', True)
+        leave_count = _awb_zone_count(z, 'leave_count')
+        enter_count = _awb_zone_count(z, 'enter_count')
         items.append(
             f'    {{ .type = {ztype}, '
             f'.rg_min = {float(z.rg.min):.6f}f, .rg_max = {float(z.rg.max):.6f}f, '
             f'.bg_min = {float(z.bg.min):.6f}f, .bg_max = {float(z.bg.max):.6f}f, '
+            f'.leave_count = {leave_count}, .enter_count = {enter_count}, '
             f'.enabled = {str(bool(enabled)).lower()} }},'
         )
     decl = (
@@ -419,6 +469,7 @@ class ipa_unit_awb_c(ipa_unit_c):
                 .outlier_bg = {float(obj.outlier_bg):.6f}f,
                 .zone_hysteresis_ratio = {float(obj.zone_hysteresis_ratio):.6f}f,
                 .zone_switch_count = {int(obj.zone_switch_count)},
+                .zone_switch_count_ratio = {float(obj.zone_switch_count_ratio):.6f}f,
                 .type_counter_max = {int(obj.type_counter_max)},
                 .fixed_ct = {{
                     .default_ct = {int(fixed_default_ct)},

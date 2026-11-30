@@ -6,9 +6,42 @@ from common import ipa_unit_c, fatal_error, cfmt_string, dict_object
 class ipa_unit_acc_c(ipa_unit_c):
     @staticmethod
     def decode_acc(name, obj):
-        def saturation_code(name, obj):
+        def saturation_entries(obj):
+            sat = obj.saturation
+            if isinstance(sat, list):
+                return sat, None
+
+            if not hasattr(sat, 'table'):
+                raise fatal_error('saturation object requires table[]')
+
+            if hasattr(sat, 'low_luma'):
+                raise fatal_error('saturation.low_luma is replaced by luma_env and luma_table')
+
+            if not hasattr(sat, 'luma_table'):
+                return sat.table, None
+
+            if not hasattr(sat, 'luma_env') or not sat.luma_env:
+                raise fatal_error('saturation.luma_env is required with luma_table')
+            rows = sat.luma_table
+            if not isinstance(rows, list) or not rows:
+                raise fatal_error('saturation.luma_table must be a non-empty array')
+            prev = None
+            for row in rows:
+                if not hasattr(row, 'luma') or not hasattr(row, 'saturation'):
+                    raise fatal_error('saturation.luma_table rows require luma and saturation')
+                value = int(row.saturation)
+                if value < 0 or value > 255:
+                    raise fatal_error(f'saturation.luma_table saturation must be in [0, 255], got {row.saturation}')
+                luma = float(row.luma)
+                if prev is not None and luma <= prev:
+                    raise fatal_error('saturation.luma_table luma must increase')
+                prev = luma
+
+            return sat.table, sat
+
+        def saturation_code(entries):
             saturation_text = str()
-            for i in obj.saturation:
+            for i in entries:
                 saturation_text += (f'''
                     {{
                         .color_temp = {i.color_temp},
@@ -343,14 +376,35 @@ class ipa_unit_acc_c(ipa_unit_c):
         acc_text = str()
         acc_obj_text = str()
         if hasattr(obj, 'saturation'):
+            sat_entries, sat_luma = saturation_entries(obj)
+            sat_luma_text = str()
+            if sat_luma is not None:
+                luma_rows = str()
+                for row in sat_luma.luma_table:
+                    luma_rows += (f'''
+                    {{
+                        .luma = {row.luma},
+                        .saturation = {int(row.saturation)}
+                    }},''')
+                acc_text += cfmt_string(f'''
+                static const esp_ipa_acc_sat_luma_t s_ipa_acc_sat_luma_{name}_config[] = {{
+                    {luma_rows}
+                }};
+                ''')
+                sat_luma_text = cfmt_string(f'''
+                .sat_luma_env = \"{sat_luma.luma_env}\",
+                .sat_luma_table = s_ipa_acc_sat_luma_{name}_config,
+                .sat_luma_table_size = ARRAY_SIZE(s_ipa_acc_sat_luma_{name}_config),
+                ''')
             acc_text += cfmt_string(f'''
                 static const esp_ipa_acc_sat_t s_ipa_acc_sat_{name}_config[] = {{
-                    {saturation_code(name, obj)}
+                    {saturation_code(sat_entries)}
                 }};
                 ''')
             acc_obj_text += cfmt_string(f'''
                 .sat_table = s_ipa_acc_sat_{name}_config,
                 .sat_table_size = ARRAY_SIZE(s_ipa_acc_sat_{name}_config),
+                {sat_luma_text}
                 '''
             )
 

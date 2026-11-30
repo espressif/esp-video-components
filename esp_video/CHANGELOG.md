@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `examples/simple_video_server` requests YUV422 (UYVY, BT.709) only when the sensor outputs RAW8, RAW10, or RAW12. The ISP converts that RAW to UYVY before JPEG encoding, and the live stream uses the same frame. Sensors that already output YUV, RGB, or JPEG keep the current format
 - Automatically refreshed sensor configuration parameters in the ISP pipeline controller after MIPI-CSI stream on
 - Supported `esp_video_isp_pipeline_deinit()` and `esp_video_isp_pipeline_init()` while the application keeps the camera device open. Capture format and buffers stay valid, so streaming can continue across the restart
 - Added `examples/manual_exp_gain` to preview on a MIPI DSI panel through `esp_board_manager` and set exposure/gain from the serial console with AGC off

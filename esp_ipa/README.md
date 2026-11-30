@@ -154,12 +154,23 @@ Developers can refer to the configuration files in [esp_cam_sensor](https://gith
     "outlier_rg": 0.0,
     "outlier_bg": 0.0,
     "zone_hysteresis_ratio": 0.0,
+    "zone_switch_count_ratio": 1.5,
     "zones":
     [
+        {
+            "type": "lct",
+            "rg": { "min": 0.80, "max": 1.00 },
+            "bg": { "min": 0.30, "max": 0.50 },
+            "leave_count": 2,
+            "enter_count": 8,
+            "enabled": true
+        },
         {
             "type": "mct",
             "rg": { "min": 0.45, "max": 0.70 },
             "bg": { "min": 0.45, "max": 0.70 },
+            "leave_count": 4,
+            "enter_count": 4,
             "enabled": true
         }
     ],
@@ -172,7 +183,7 @@ Developers can refer to the configuration files in [esp_cam_sensor](https://gith
 
 | Parameter | Type | Range | Description |
 |:-:|:-:|:-:|:-|
-| zones | Array | non-empty for model 2 | Each entry: **`type`** (`uhct`, `hct`, `mct`, `lct`, `ulct`, `green`, `skin`), **`rg`**.min/max, **`bg`**.min/max (chromaticity bounds on **R/G** and **B/G**), **`enabled`** (optional, default true). First matching enabled neutral zone wins. |
+| zones | Array | non-empty for model 2 | Each entry: **`type`** (`uhct`, `hct`, `mct`, `lct`, `ulct`, `green`, `skin`), **`rg`**.min/max, **`bg`**.min/max (chromaticity bounds on **R/G** and **B/G**), **`leave_count`**, **`enter_count`**, **`enabled`** (optional, default true). These seven types are fixed. Each type has one `leave_count` and one `enter_count`, so a configuration has at most 14 of these integers. A JSON entry cannot add another threshold. First matching enabled neutral zone wins. Repeated entries of one `type` share that one pair; the generator rejects a later enabled entry of that type when the counts differ. Runtime uses the first enabled entry. |
 | ref_points | Array | ≥1 for model 2 | Each entry: **`ct`** (Kelvin), **`rg`**, **`bg`**, **`radius`** (attraction in chroma space; `0` disables snapping for that point). |
 | startup_zone | String | `uhct`, `hct`, `mct`, `lct`, `ulct` | Optional model-2 startup zone. Uses the first matching reference point for initial gains and CT, then continues automatic AWB. Omitted: preserve normal white-point scanning without a startup preset. |
 | startup_hold_frames | Integer | ≥ 0 | Hold startup WBG for this many calls carrying AWB statistics; requires `startup_zone`. AWB calculation, statistics scanning and CT export continue. Default `0`: no hold. |
@@ -181,9 +192,12 @@ Developers can refer to the configuration files in [esp_cam_sensor](https://gith
 | export_ct | Boolean | true or false | If **true**, publish estimated CT to **`ct`**. |
 | zone_switch_count | Integer | ≥ 1 | Frames per ref-point slot before advancing the scan index (use `1` for fastest wrap). |
 | type_counter_max | Integer | >0 | Ceiling for per-zone hit counters before decay (generator default 20000 if omitted). |
+| leave_count | Integer | ≥ 0 | Hits another zone must accumulate before this zone can be left. The switch uses the larger of this value and the target zone `enter_count`. Both `0` keep the previous switch: the new zone replaces the current one once its hit count is greater. One value per zone type. |
+| enter_count | Integer | ≥ 0 | Hits this zone must accumulate before it can become current. Raise it on a zone that a large warm or skin-colored area would otherwise lock, such as `lct` `enter_count` `8` in the example. Lower the current zone `leave_count` when the estimate should return to the real higher CT sooner: leaving that `lct` for `mct` waits for `max(2, 4)` frames. Both `0` keep the previous hit-count comparison. One value per zone type. |
 | outlier_rg | Float | ≥ 0 | Reject sub-window when \|R/G − prev\| exceeds this; `0` disables. |
 | outlier_bg | Float | ≥ 0 | Same for B/G. |
 | zone_hysteresis_ratio | Float | ≥ 0 | Zone-switch stickiness; `0` disables. |
+| zone_switch_count_ratio | Float | > 0 | New ref box must reach this multiple of the current zone's count before the zone and published CT switch. Default `1.5`. |
 
 **AWB model 2 startup white balance** — optionally set `startup_zone` to `uhct`, `hct`, `mct`, `lct`, or `ulct`. Initializes gains and CT from the first valid reference point in the selected enabled zone, then continues automatic AWB. Omitting this parameter preserves normal startup white-point scanning. Returns `ESP_ERR_INVALID_ARG` if no matching reference is available. Startup CT is published to **`ct`**; subsequent CT updates require `export_ct: true`.
 
@@ -259,11 +273,37 @@ Legacy single preset (still supported):
 
 | Parameter | Type | Range | Description |
 |:-:|:-:|:-:|:-|
-| saturation | Array | / | The saturation value and color temperature mapping table adopted the principle of nearest neighbor indexing |
+| saturation | Array or Object | / | Color temperature mapping table. An array is that table. An object holds `table` and optional `luma_table` |
 | color_temp | Integer | >0 | Color temperature value |
-| value | Integer | <div style="white-space: nowrap;">[0,255]</div> | Saturation value |
+| value | Integer | <div style="white-space: nowrap;">[0,255]</div> | Saturation value in the color temperature table |
+| luma_env | String | / | Luma variable read by `luma_table`. Required when `luma_table` is present |
+| luma_table | Array | / | Luma and saturation rows. Omitted keeps the color temperature table only |
+| luma | Float | / | Row luma. Each row must be greater than the previous row |
+| saturation | Integer | <div style="white-space: nowrap;">[0,255]</div> | Saturation for that luma row |
+| table | Array | / | Color temperature mapping table when saturation is an object |
 
-Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS` takes an `int`: `0` stops later saturation updates, and any other value runs them again. `ESP_IPA_ACC_G_SAT_STATUS` reads that flag. Stopping does not clear the last saturation value. The next run after resume publishes the table value for the current color temperature.
+Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS` takes an `int`: `0` stops later saturation updates, and any other value runs them again. `ESP_IPA_ACC_G_SAT_STATUS` reads that flag. Stopping does not clear the last saturation value. The next run after resume publishes the table value for the current color temperature. When `luma_table` is present and `luma_env` is at or below the last row, the nearest row is written even if `ct` is missing. A higher luma, or a missing luma variable, uses the color temperature table, and that fallback waits for `ct`. CCM and LSC also wait for `ct`.
+
+```json
+"saturation":
+{
+    "luma_env": "env.luma.avg",
+    "luma_table":
+    [
+        { "luma": 0, "saturation": 0 },
+        { "luma": 5, "saturation": 32 },
+        { "luma": 10, "saturation": 64 },
+        { "luma": 20, "saturation": 128 }
+    ],
+    "table":
+    [
+        {
+            "color_temp": 0,
+            "value": 128
+        }
+    ]
+}
+```
 
 ---
 
@@ -1297,26 +1337,40 @@ Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS
 | model0_param | Object | / | Model 0 parameters |
 | luma_env | String | / | Pipeline variable for environment luma. Omit the key to use `env.luma.avg`. JSON `null` or the string `NULL` is C `NULL`, and that frame has no luma |
 | day_luma_threshold | Float | / | Day environment luma threshold. Bright when luma is greater |
-| day_switch_night_time_us | Integer | >=0 | Transition time from day to night, microseconds. Omitted key is `0` |
+| day_switch_night_time_us | Integer | >=0 | After saturation, night color and the IR flag are published, wait this long before night-leave timing starts, microseconds. Omitted key is `0`. The IR-CUT is not held off for this wait |
 | day_keep_time_us | Integer | >=0 | Dark must hold this long before leaving day, microseconds |
 | night_ir_factor | Float | / | Multiply environment luma at night before the threshold compare. Omitted key is `1.0` |
 | night_luma_threshold | Float | / | Night environment luma threshold. Bright when `luma * night_ir_factor` is greater |
-| night_switch_day_time_us | Integer | >=0 | Transition time from night to day, microseconds. Omitted key is `0` |
+| night_switch_day_time_us | Integer | >=0 | Wait after the IR lamp turns off and before CCM, color temperature, saturation and the night image blocks start again, microseconds. Omitted key is `0` |
 | night_keep_time_us | Integer | >=0 | Bright luma and non-zero AWB R and G must hold this long before leaving night, microseconds |
 | night_awb | Object | / | AWB statistics window written when the switch to night starts. `green`/`rg`/`bg` each have `max` and `min` |
 | night_ccm | Object | / | CCM written when the switch to night starts. `matrix` has 9 elements, row-major |
 | night_red_gain | Float | / | Red gain written when the switch to night starts |
 | night_blue_gain | Float | / | Blue gain written when the switch to night starts |
+| night_bf | Object | / | Optional night Bayer filter `level` and 3x3 `matrix`. Omitted key keeps ADN. A nested `night_image` object is rejected |
+| night_demosaic | Object | / | Optional night demosaic `gradient_ratio`. Omitted key keeps ADN |
+| night_sharpen | Object | / | Optional night sharpen `h_thresh`, `l_thresh`, `h_coeff`, `m_coeff` and 3x3 `matrix`. Omitted key keeps AEN |
+| night_gamma | Object | / | Optional night gamma. `x` and `y` each have 16 points and are written to red, green and blue. `x` is `16, 32, ..., 240, 255`. `gamma_param` replaces `y` with the same curve AEN builds from that gamma. Omitted key keeps AEN |
+| night_contrast | Integer | / | Optional night contrast. Omitted key keeps AEN |
+| night_lsc | Object | / | Optional night LSC for one picture size. `img_w` and `img_h` are that size. `calibrations_r_tbl`, `calibrations_gr_tbl`, `calibrations_gb_tbl` and `calibrations_b_tbl` are the night gain table. `lsc_tbl_size` must match the four arrays and the LSC grid of `img_w` x `img_h`. A sensor size that differs does not publish this table. Each value is a linear gain, and 1.0 is unity. Optional `scale` >= 0 is applied when the table is generated: `1 + (gain - 1) * scale`. Omitting it keeps the table. `scale` 0 stores a flat 1.0 table. `disable_gain` <= 0 does not turn LSC off by gain. Used while `ir_enable` is set and the sensor size matches. Day keeps `acc.lsc` |
 
-When the `luma_env` key is omitted, it becomes `env.luma.avg`. JSON `null` and the string `NULL` stay C `NULL`. IR does not compute luma from AE statistics.
+When the `luma_env` key is omitted, it becomes `env.luma.avg`. JSON `null` and the string `NULL` stay C `NULL`. IR does not compute luma from AE statistics. If the variable exists, IR reads its last value, including a value IAN published on an earlier frame. If this frame has no luma, day counts the frame as bright and night counts it as dark, and the hold timer restarts.
 
-Day compares luma with `day_luma_threshold`. Night multiplies luma by `night_ir_factor` before comparing with `night_luma_threshold`. A bright night frame starts leaving only when AWB statistics are present and both R and G are non-zero. No luma, missing AWB, R=0, or G=0 keeps night and does not advance the timer. Day turns IR on when it stays dark for `day_keep_time_us`. Night turns IR off when bright luma and AWB R and G stay non-zero for `night_keep_time_us`. `day_switch_night_time_us` is the day-to-night transition; night judging starts after it. `night_switch_day_time_us` is the night-to-day transition; day judging starts after it. Switching publishes `metadata.ir_enable` (`IPA_METADATA_FLAGS_IR`).
+Day is bright when luma is greater than `day_luma_threshold`. Dark must stay at or below that value for `day_keep_time_us`. That frame writes saturation `0` and stops later saturation updates with `ESP_IPA_ACC_S_SAT_STATUS`. It also stops AWB (`ESP_IPA_AWB_S_STATUS`), IAN color-temperature estimation (`ESP_IPA_IAN_S_CT_STATUS`) and CCM (`ESP_IPA_ACC_S_CCM_STATUS`), writes `night_awb`, `night_ccm`, `night_red_gain` and `night_blue_gain`, and sets `metadata.ir_enable` (`IPA_METADATA_FLAGS_IR`). The pipeline applies saturation before the IR-CUT, and the IR-CUT takes its own switching time, so these flags are one step. This frame also calls `ESP_IPA_AGC_S_RESET_TOTAL_GAIN` once. The filtered total gain becomes 0, and AGC ignores the next `exposure_frame_delay` frames so the dark-scene gain is not filtered down frame by frame and is not written back from a frame still exposed before the lamp. `day_switch_night_time_us` then holds the night state before night-leave timing starts. A zero wait enters that state on the next process. The IR-CUT is not held off during the wait.
 
-The switch to night stops AWB (`ESP_IPA_AWB_S_STATUS`), IAN color-temperature estimation (`ESP_IPA_IAN_S_CT_STATUS`), CCM (`ESP_IPA_ACC_S_CCM_STATUS`) and saturation, then writes `night_awb`, `night_ccm`, `night_red_gain`, `night_blue_gain` and saturation `0`. Entering day starts those modules again. Each module clears its applied index (`-1`, or the AWB statistics window) and republishes on its next process. IR does not store or restore the previous saturation.
+Night multiplies luma by `night_ir_factor` and compares it with `night_luma_threshold`. A bright result also requires AWB statistics with non-zero R and G. That condition must hold for `night_keep_time_us`. A dark frame, missing luma, missing AWB, R=0, or G=0 restarts the timer.
 
-**Note**: The IR module should be put the last node of the Json configuration file.
+The IR lamp turns off when that hold finishes, before `night_switch_day_time_us`. IR clears `metadata.ir_enable` at that moment and calls `ESP_IPA_AGC_S_RESET_TOTAL_GAIN` for every AWB model. The filtered total gain becomes 0. AGC then ignores the next `exposure_frame_delay` frames, so a frame that was still exposed under the lamp does not write the night gain back. The next frame outside the AGC hold band takes the exposure and gain of that frame. A sample inside the hold band leaves the cleared value in place. CCM, color temperature, saturation and the night image blocks stay stopped through this wait, so the ISP keeps the last night Bayer filter, demosaic, sharpen, gamma and contrast.
 
-**Note**: `esp_ipa_pipeline_process()` requires the lower layer to keep uploading real-time ISP statistics every cycle. IPA may update statistics parameters from configuration or metadata (for example region or range), but the statistics stream must not stop. With the default `luma_env` (`env.luma.avg`), IAN only refreshes that variable when the current frame carries AE; IR still reads the last published value for `day_keep_time_us` and `night_keep_time_us`. Stopping AE upload or calling process without AE can therefore advance IR hold timing on stale luma. That cached-luma path is not a skipped decision. JSON `null` / `"NULL"` (`luma_env == NULL`) means this frame has no luma, so IR does not advance the day/night decision. `esp_ipa_pipeline_process()` still returns `ESP_OK`. The application does not drop the frame. 
+Only AWB model 2 also starts AWB and calls `ESP_IPA_AWB_S_GLOBAL_STATS` at this step. Model 2 publishes the JSON `awb.range` and does not use that frame's statistics. Following frames keep this range until `counted` reaches `min_counted` and the R, G and B sums are all non-zero. AWB then writes `red_gain_scale / (sum_r / sum_g)` and `blue_gain_scale / (sum_b / sum_g)` and starts the reference scan. The scan publishes a new gain only after one full pass of the reference list. Other AWB models leave AWB stopped until day. This global stage is stored in the AWB snapshot. A restore keeps it, including after day has started, so the next white points still publish that global gain before a reference window is selected.
+
+Entering day starts color temperature, CCM, saturation and each night image block IR replaced. For model 2, AWB is already running, so this second start does not clear the gain written from `awb.range`. For any other model, this start is the first one after night, so it clears the applied window and gain and publishes that model's own result. Resuming saturation sets its table index to `-1`. The next ACC process writes the nearest `luma_table` row when `luma_env` is at or below the last row, and otherwise the color-temperature table. Restoring the lamp-off wait writes saturation `0`. Model 2 keeps the window and gain it already published and writes only `night_ccm`. Models 0, 1 and 3 stay stopped, and the restore writes `night_awb`, `night_red_gain`, `night_blue_gain` and `night_ccm`. The same restore writes each configured night image block again. `ir_enable` stays clear and those blocks stay stopped.
+
+While `ir_enable` is set, every process writes each night ISP key that is present. `night_bf`, `night_demosaic`, `night_sharpen`, `night_gamma` and `night_contrast` are independent. Any subset is valid, including none. A nested `night_image` object is rejected. An omitted key stays with ADN or AEN and keeps updating. A present key stops only that block until day starts, including `night_switch_day_time_us`. Starting it sets that block's table index to `-1`, and the next process writes the day table. That first gamma write sets the red, green and blue channel flags even when the day curve matches the cached one. If luma is missing, the cached day curve is published. `ESP_IPA_ADN_S_STATUS` and `ESP_IPA_AEN_S_STATUS` stop the whole module and are stored in the snapshot, so a restore on a new pipeline keeps the module stopped. `night_lsc` is independent. `disable_gain` > 0 turns LSC off when the sensor gain is greater than or equal to it. Otherwise IR writes the night gain table when the sensor width and height match `img_w` and `img_h`. A different picture size leaves that table unpublished. Optional `scale` is applied when that table is generated: `1 + (gain - 1) * scale`. Omitting it keeps the written gains. `scale` 0 stores a flat 1.0 table. Leaving night writes the ACC result: the enabled day table, or `enable` false when ACC has disabled LSC or no day table was stored. Restoring a lamp-off snapshot uses that same ACC result, including when the target pipeline still holds the night table. A day snapshot saved at init keeps the default LSC table already written. The color-temperature lookup stays open, and the next process selects again when a color temperature exists. Restoring a night snapshot writes that same night table, or turns LSC off from the snapshot gain AGC writes with `IPA_METADATA_FLAGS_GN`. A process frame uses `sensor.cur_gain` for `disable_gain`, including when `metadata.gain` is an AGC request the sensor step has not taken.
+
+**Note**: Put `ir` last in the sensor JSON object.
+
+**Note**: `esp_ipa_pipeline_process()` returns `ESP_OK` when this frame has no luma. The application does not drop the frame. 
 
 ---
 

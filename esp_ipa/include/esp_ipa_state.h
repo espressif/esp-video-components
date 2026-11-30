@@ -16,8 +16,12 @@ extern "C" {
 
 /**
  * @brief Schema version stored in esp_ipa_state_t::version.
+ *
+ * Version 2 stores the LSC table already written separately from the open
+ * color-temperature lookup. A version 1 snapshot is rejected before the CRC
+ * is read.
  */
-#define ESP_IPA_STATE_VERSION 1
+#define ESP_IPA_STATE_VERSION 2
 
 /** @brief AWB reference records kept in esp_ipa_awb_ref_scan_state_t::rec. */
 #define ESP_IPA_AWB_REF_MAX     64
@@ -73,26 +77,34 @@ typedef struct {
  * @brief ADN Bayer-filter computed state.
  *
  * An index of -1 means the Bayer-filter table has not been applied.
+ * enable is 0 when this block is stopped. Resuming sets index to -1.
  */
 typedef struct {
     int32_t index;                  /*!< Bayer filter table index */
+    uint8_t enable;                 /*!< Bayer-filter calculation enable */
 } esp_ipa_adn_bf_state_t;
 
 /**
  * @brief ADN demosaic computed state.
  *
  * An index of -1 means the demosaic table has not been applied.
+ * enable is 0 when this block is stopped. Resuming sets index to -1.
  */
 typedef struct {
     int32_t index;                  /*!< Demosaic table index */
+    uint8_t enable;                 /*!< Demosaic calculation enable */
 } esp_ipa_adn_dm_state_t;
 
 /**
  * @brief ADN (`esp_ipa_adn`) computed state.
+ *
+ * enable is 0 when the module is stopped. A stopped module does not update
+ * either block. Resuming sets each running block index to -1.
  */
 typedef struct {
     esp_ipa_adn_bf_state_t bf;
     esp_ipa_adn_dm_state_t dm;
+    uint8_t enable;                 /*!< ADN calculation enable */
 } esp_ipa_adn_state_t;
 
 /**
@@ -148,11 +160,14 @@ typedef struct {
  * table in use (the backlight table when backlight is active). -1 means no
  * node has been applied. Model 0 uses that node. Model 1 interpolates toward
  * the next node between knots, so the applied curve is stored in curve.
- * curve is meaningful when valid is non-zero.
+ * curve is meaningful when valid is non-zero. enable is 0 when this block
+ * is stopped. Resuming sets index to -1 so the next process publishes the
+ * day curve.
  */
 typedef struct {
     int32_t index;                  /*!< Gamma table node; -1 if none */
     uint8_t valid;                  /*!< curve holds the previous gamma */
+    uint8_t enable;                 /*!< Gamma calculation enable */
     esp_ipa_gamma_t curve;          /*!< Previous gamma */
 } esp_ipa_aen_gamma_state_t;
 
@@ -163,6 +178,7 @@ typedef struct {
  */
 typedef struct {
     int32_t index;                  /*!< Sharpen table index */
+    uint8_t enable;                 /*!< Sharpen calculation enable */
 } esp_ipa_aen_sharpen_state_t;
 
 /**
@@ -172,10 +188,14 @@ typedef struct {
  */
 typedef struct {
     int32_t index;                  /*!< Contrast table index */
+    uint8_t enable;                 /*!< Contrast calculation enable */
 } esp_ipa_aen_con_state_t;
 
 /**
  * @brief AEN (`esp_ipa_aen`) computed state.
+ *
+ * enable is 0 when the module is stopped. A stopped block keeps its last
+ * output and is not updated. Resuming that block sets its index to -1.
  */
 typedef struct {
     esp_ipa_aen_luma_state_t luma;
@@ -183,12 +203,14 @@ typedef struct {
     esp_ipa_aen_gamma_state_t gamma;
     esp_ipa_aen_sharpen_state_t sharpen;
     esp_ipa_aen_con_state_t con;
+    uint8_t enable;                 /*!< AEN calculation enable */
 } esp_ipa_aen_state_t;
 
 /**
  * @brief ACC saturation computed state.
  *
  * An index of -1 means the saturation table has not been applied.
+ * An index of -2 or below is a luma-table row: row = -2 - index.
  * enable is 0 when saturation updates are stopped. Resuming sets index to -1.
  */
 typedef struct {
@@ -215,12 +237,17 @@ typedef struct {
 /**
  * @brief ACC LSC computed state.
  *
- * An index of -1 means that table has not been applied.
+ * An index of -1 means that lookup has not been committed. published keeps
+ * the table already written, including the default table from init, while
+ * the color-temperature lookup is still open.
  */
 typedef struct {
-    int32_t gain_index;             /*!< LSC gain-table index */
-    int32_t ct_index;               /*!< LSC color-temperature index */
+    int32_t gain_index;             /*!< Committed LSC gain-table index */
+    int32_t ct_index;               /*!< Committed LSC color-temperature index */
+    int32_t pub_gain_index;         /*!< Gain index of the table already written */
+    int32_t pub_ct_index;           /*!< Color-temperature index of that table */
     uint8_t disabled;               /*!< LSC was disabled */
+    uint8_t published;              /*!< A table was written; the lookup may still be open */
 } esp_ipa_acc_lsc_state_t;
 
 /**
@@ -458,11 +485,13 @@ typedef struct {
  * @brief AWB (`esp_ipa_awb`) computed state.
  *
  * The startup-hold clock is cleared by set and is not stored.
+ * global_boot is stored. Restoring it continues a model 2 global-statistics wait.
  * enable is 0 when AWB is stopped. Resuming clears the applied statistics window.
  */
 typedef struct {
     uint32_t model;                 /*!< esp_ipa_awb_model_t */
     uint8_t enable;                 /*!< AWB calculation enable */
+    uint8_t global_boot;            /*!< 0 off, 1 publish the JSON range, 2 wait for white points */
     float prev_green_luma;          /*!< Previous green luma */
     esp_ipa_awb_gain_state_t gain;
     esp_ipa_awb_range_state_t range;

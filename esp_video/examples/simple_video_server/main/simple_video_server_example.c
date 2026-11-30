@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: ESPRESSIF MIT
  */
@@ -544,6 +544,36 @@ static esp_err_t init_web_cam_video(web_cam_video_t *video, const web_cam_video_
     memset(&format, 0, sizeof(struct v4l2_format));
     format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     ESP_GOTO_ON_ERROR(ioctl(fd, VIDIOC_G_FMT, &format), fail0, TAG, "Failed get fmt from %s", config->dev_name);
+
+    /*
+     * Switch to UYVY only when the sensor outputs RAW. The ISP converts that
+     * RAW to YUV422 (UYVY), which is also the JPEG encoder input.
+     * 1080p uses the BT.709 matrix. The default encoding is BT.601.
+     * Sensors that already output YUV, RGB, or JPEG keep the current format.
+     */
+    esp_cam_sensor_format_t sensor_fmt;
+
+    memset(&sensor_fmt, 0, sizeof(sensor_fmt));
+    if (ioctl(fd, VIDIOC_G_SENSOR_FMT, &sensor_fmt) == 0 &&
+            (sensor_fmt.format == ESP_CAM_SENSOR_PIXFORMAT_RAW8 ||
+             sensor_fmt.format == ESP_CAM_SENSOR_PIXFORMAT_RAW10 ||
+             sensor_fmt.format == ESP_CAM_SENSOR_PIXFORMAT_RAW12)) {
+        uint32_t width = format.fmt.pix.width;
+        uint32_t height = format.fmt.pix.height;
+
+        memset(&format, 0, sizeof(format));
+        format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        format.fmt.pix.width = width;
+        format.fmt.pix.height = height;
+        format.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
+        format.fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_709;
+        ESP_GOTO_ON_ERROR(ioctl(fd, VIDIOC_S_FMT, &format), fail0, TAG, "failed to set YUV422 on %s", config->dev_name);
+        memset(&format, 0, sizeof(format));
+        format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        ESP_GOTO_ON_ERROR(ioctl(fd, VIDIOC_G_FMT, &format), fail0, TAG, "Failed get fmt from %s", config->dev_name);
+        ESP_GOTO_ON_FALSE(format.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY, ESP_ERR_NOT_SUPPORTED, fail0, TAG,
+                          "YUV422 is not available on %s", config->dev_name);
+    }
 
 #if CONFIG_EXAMPLE_SELECT_JPEG_HW_DRIVER
     if (format.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB565X) {
