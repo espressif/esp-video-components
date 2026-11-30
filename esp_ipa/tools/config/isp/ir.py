@@ -4,6 +4,183 @@
 from common import ipa_unit_c, fatal_error, cfmt_string, dict_object
 
 
+def _matrix9(obj, what):
+    if not hasattr(obj, 'matrix') or len(obj.matrix) != 9:
+        raise fatal_error(f'{what} matrix must have exactly 9 elements')
+    m = obj.matrix
+    return (
+        f'{{{m[0]}, {m[1]}, {m[2]}}},\n'
+        f'                                {{{m[3]}, {m[4]}, {m[5]}}},\n'
+        f'                                {{{m[6]}, {m[7]}, {m[8]}}}'
+    )
+
+
+def _night_gamma_xy(gamma):
+    if not hasattr(gamma, 'x') or len(gamma.x) != 16:
+        raise fatal_error('ir.model0_param.night_gamma.x must have 16 elements')
+    if hasattr(gamma, 'gamma_param'):
+        gamma_param = float(gamma.gamma_param)
+        linear_gain = 1.0 / ((256 - (255 / 16)) / 255) ** gamma_param
+        y = [int(min((x / 255) ** gamma_param * 255 * linear_gain, 255) + 0.5) for x in gamma.x]
+    else:
+        y = gamma.y
+        if len(y) != 16:
+            raise fatal_error('ir.model0_param.night_gamma.y must have 16 elements')
+    return ', '.join(str(v) for v in gamma.x), ', '.join(str(v) for v in y)
+
+
+def _night_isp_c(name, param):
+    """Each night ISP key is optional. A missing key stays NULL and ADN or AEN keeps that block."""
+    if hasattr(param, 'night_image'):
+        raise fatal_error(
+            'ir.model0_param.night_image is replaced by night_bf, night_demosaic, '
+            'night_sharpen, night_gamma and night_contrast')
+
+    text = ''
+    rhs = {
+        'night_bf': 'NULL',
+        'night_demosaic': 'NULL',
+        'night_sharpen': 'NULL',
+        'night_gamma': 'NULL',
+        'night_contrast': 'NULL',
+    }
+
+    if hasattr(param, 'night_bf'):
+        bf = param.night_bf
+        if not hasattr(bf, 'level'):
+            raise fatal_error('ir.model0_param.night_bf.level is required')
+        text += f'''
+            static const esp_ipa_denoising_bf_t s_ipa_ir_{name}_night_bf = {{
+                .level = {int(bf.level)},
+                .matrix = {{
+                    {_matrix9(bf, 'night_bf')}
+                }}
+            }};
+            '''
+        rhs['night_bf'] = f'&s_ipa_ir_{name}_night_bf'
+
+    if hasattr(param, 'night_demosaic'):
+        dm = param.night_demosaic
+        if not hasattr(dm, 'gradient_ratio'):
+            raise fatal_error('ir.model0_param.night_demosaic.gradient_ratio is required')
+        text += f'''
+            static const esp_ipa_demosaic_t s_ipa_ir_{name}_night_demosaic = {{
+                .gradient_ratio = {dm.gradient_ratio}
+            }};
+            '''
+        rhs['night_demosaic'] = f'&s_ipa_ir_{name}_night_demosaic'
+
+    if hasattr(param, 'night_sharpen'):
+        sh = param.night_sharpen
+        for key in ('h_thresh', 'l_thresh', 'h_coeff', 'm_coeff'):
+            if not hasattr(sh, key):
+                raise fatal_error(f'ir.model0_param.night_sharpen.{key} is required')
+        text += f'''
+            static const esp_ipa_sharpen_t s_ipa_ir_{name}_night_sharpen = {{
+                .h_thresh = {int(sh.h_thresh)},
+                .l_thresh = {int(sh.l_thresh)},
+                .h_coeff = {sh.h_coeff},
+                .m_coeff = {sh.m_coeff},
+                .matrix = {{
+                    {_matrix9(sh, 'night_sharpen')}
+                }}
+            }};
+            '''
+        rhs['night_sharpen'] = f'&s_ipa_ir_{name}_night_sharpen'
+
+    if hasattr(param, 'night_gamma'):
+        x_text, y_text = _night_gamma_xy(param.night_gamma)
+        text += f'''
+            static const esp_ipa_gamma_t s_ipa_ir_{name}_night_gamma = {{
+                .red = {{ .x = {{ {x_text} }}, .y = {{ {y_text} }} }},
+                .green = {{ .x = {{ {x_text} }}, .y = {{ {y_text} }} }},
+                .blue = {{ .x = {{ {x_text} }}, .y = {{ {y_text} }} }}
+            }};
+            '''
+        rhs['night_gamma'] = f'&s_ipa_ir_{name}_night_gamma'
+
+    if hasattr(param, 'night_contrast'):
+        text += f'''
+            static const uint32_t s_ipa_ir_{name}_night_contrast = {int(param.night_contrast)};
+            '''
+        rhs['night_contrast'] = f'&s_ipa_ir_{name}_night_contrast'
+
+    return text, rhs
+
+
+# Matches ISP_LL_LSC_GRID_HEIGHT and ISP_LSC_GET_GRIDS().
+_LSC_GRID = 32
+
+
+def _lsc_grids(length):
+    return (int(length) - 1) // 2 // _LSC_GRID + 2
+
+
+def _night_lsc_c(name, lsc):
+    if lsc is None:
+        return '', 'NULL'
+    if not hasattr(lsc, 'disable_gain'):
+        raise fatal_error('ir.model0_param.night_lsc.disable_gain is required')
+    if not hasattr(lsc, 'img_w') or not hasattr(lsc, 'img_h'):
+        raise fatal_error('ir.model0_param.night_lsc.img_w and img_h are required')
+    if not hasattr(lsc, 'lsc_tbl_size'):
+        raise fatal_error('ir.model0_param.night_lsc.lsc_tbl_size is required')
+    scale = 1.0 if not hasattr(lsc, 'scale') or lsc.scale is None else float(lsc.scale)
+    if scale < 0:
+        raise fatal_error('ir.model0_param.night_lsc.scale must be >= 0')
+
+    channels = ('r', 'gr', 'gb', 'b')
+    tables = {}
+    for channel in channels:
+        key = f'calibrations_{channel}_tbl'
+        if not hasattr(lsc, key) or not getattr(lsc, key):
+            raise fatal_error(f'ir.model0_param.night_lsc.{key} is required')
+        tables[channel] = list(getattr(lsc, key))
+
+    size = len(tables['r'])
+    for channel in channels[1:]:
+        if len(tables[channel]) != size:
+            raise fatal_error('ir.model0_param.night_lsc channel tables must have the same length')
+    if int(lsc.lsc_tbl_size) != size:
+        raise fatal_error('ir.model0_param.night_lsc.lsc_tbl_size does not match the tables')
+    need = _lsc_grids(lsc.img_w) * _lsc_grids(lsc.img_h)
+    if size != need:
+        raise fatal_error(
+            f'ir.model0_param.night_lsc length {size} does not match '
+            f'{lsc.img_w}x{lsc.img_h} grid {need}'
+        )
+
+    def quant(value):
+        # Pull the night table toward 1.0: out = 1 + (v - 1) * scale.
+        out = 1.0 + (float(value) - 1.0) * scale
+        gain = int(round(out * 256))
+        if gain < 0 or gain > 1023:
+            raise fatal_error(f'ir.model0_param.night_lsc gain {value} at scale {scale} is outside 0..1023/256')
+        return gain
+
+    text = ''
+    fields = []
+    for channel in channels:
+        values = ', '.join(f'{{.val = {quant(v)}}}' for v in tables[channel])
+        text += f'''
+            static const isp_lsc_gain_t s_ipa_ir_{name}_night_lsc_{channel}[] = {{
+                {values}
+            }};
+            '''
+        fields.append(f'.gain_{channel} = s_ipa_ir_{name}_night_lsc_{channel}')
+
+    text += f'''
+            static const esp_ipa_ir_lsc_t s_ipa_ir_{name}_night_lsc = {{
+                .disable_gain = {lsc.disable_gain},
+                .width = {int(lsc.img_w)},
+                .height = {int(lsc.img_h)},
+                {", ".join(fields)},
+                .lsc_gain_array_size = {size}
+            }};
+            '''
+    return text, f'&s_ipa_ir_{name}_night_lsc'
+
+
 class ipa_unit_ir_c(ipa_unit_c):
     def __init__(self, obj, name, unit_type, sensor=None):
         self.sensor = sensor
@@ -74,8 +251,10 @@ class ipa_unit_ir_c(ipa_unit_c):
             luma_env_rhs = f'"{param.luma_env}"'
 
         enable_log = 'true' if param.enable_log else 'false'
+        image_code, image_rhs = _night_isp_c(name, param)
+        lsc_code, lsc_rhs = _night_lsc_c(name, getattr(param, 'night_lsc', None))
 
-        ir_code = cfmt_string(f'''
+        ir_code = image_code + lsc_code + cfmt_string(f'''
             static esp_ipa_ir_model0_config_t s_ipa_ir_{name}_model0_config = {{
                 .luma_env = {luma_env_rhs},
                 .day_luma_threshold = {param.day_luma_threshold},
@@ -102,6 +281,12 @@ class ipa_unit_ir_c(ipa_unit_c):
                 }},
                 .night_red_gain = {param.night_red_gain},
                 .night_blue_gain = {param.night_blue_gain},
+                .night_bf = {image_rhs['night_bf']},
+                .night_demosaic = {image_rhs['night_demosaic']},
+                .night_sharpen = {image_rhs['night_sharpen']},
+                .night_gamma = {image_rhs['night_gamma']},
+                .night_contrast = {image_rhs['night_contrast']},
+                .night_lsc = {lsc_rhs},
                 .enable_log = {enable_log}
             }};
             static const esp_ipa_ir_config_t s_ipa_ir_{name}_config = {{

@@ -705,6 +705,69 @@ TEST_CASE("Auto color correction test", "[IPA]")
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
 
+TEST_CASE("ACC saturation luma table", "[IPA][ACC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_acc_config_t acc;
+    static const esp_ipa_acc_sat_luma_t luma_table[] = {
+        { .luma = 0, .saturation = 0 },
+        { .luma = 5, .saturation = 32 },
+        { .luma = 10, .saturation = 64 },
+        { .luma = 20, .saturation = 128 },
+    };
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    const struct {
+        float luma;
+        uint32_t saturation;
+    } rows[] = {
+        { 0, 0 },
+        { 7, 32 },
+        { 8, 64 },
+        { 20, 128 },
+        { 21, 1 },
+    };
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->acc);
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&acc, base->acc, sizeof(acc));
+    acc.sat_luma_env = "sat_luma";
+    acc.sat_luma_table = luma_table;
+    acc.sat_luma_table_size = sizeof(luma_table) / sizeof(luma_table[0]);
+    cfg.acc = &acc;
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_FALSE(esp_ipa_has_int32_var(handle->ipa_array[0], "ct"));
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]) - 1; i++) {
+        esp_ipa_set_float(handle->ipa_array[0], "sat_luma", rows[i].luma);
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
+        TEST_ASSERT_EQUAL_UINT32(rows[i].saturation, metadata.saturation);
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_CCM);
+    }
+
+    /* Above the last luma row, and still no color temperature: keep the luma value. */
+    esp_ipa_set_float(handle->ipa_array[0], "sat_luma", 21.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_ST);
+    TEST_ASSERT_EQUAL_UINT32(128, metadata.saturation);
+
+    esp_ipa_set_int32(handle->ipa_array[0], "ct", 1000);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
+    TEST_ASSERT_EQUAL_UINT32(rows[4].saturation, metadata.saturation);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
 TEST_CASE("ACC CCM gain LUT blend test", "[IPA][ACC]")
 {
     esp_ipa_pipeline_handle_t handle = NULL;
@@ -2009,7 +2072,7 @@ TEST_CASE("AWB model_2 zone", "[IPA]")
     awb.enable_sub_win = false;
     cfg.awb = &awb;
 
-    /* test_apps_dummy.json awb lines 216–239 (copied into awb) */
+    /* Values copied from test_apps_dummy.json, including leave_count and enter_count. */
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, awb.new_w);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, awb.prev_w);
     TEST_ASSERT_FALSE(awb.export_ct);
@@ -2018,6 +2081,7 @@ TEST_CASE("AWB model_2 zone", "[IPA]")
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, awb.outlier_rg);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, awb.outlier_bg);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, awb.zone_hysteresis_ratio);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.5f, awb.zone_switch_count_ratio);
     TEST_ASSERT_EQUAL_UINT32(1, awb.zones_count);
     TEST_ASSERT_EQUAL_UINT32(1, awb.ref_points_count);
     TEST_ASSERT_NOT_NULL(awb.zones);
@@ -2027,6 +2091,8 @@ TEST_CASE("AWB model_2 zone", "[IPA]")
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.70f, awb.zones[0].rg_max);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.45f, awb.zones[0].bg_min);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.70f, awb.zones[0].bg_max);
+    TEST_ASSERT_EQUAL_UINT32(4, awb.zones[0].leave_count);
+    TEST_ASSERT_EQUAL_UINT32(8, awb.zones[0].enter_count);
     TEST_ASSERT_TRUE(awb.zones[0].enabled);
     TEST_ASSERT_EQUAL_UINT32(5200, awb.ref_points[0].ct);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.55f, awb.ref_points[0].rg);
@@ -2049,6 +2115,145 @@ TEST_CASE("AWB model_2 zone", "[IPA]")
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
     TEST_ASSERT_NOT_EQUAL_HEX32(0, metadata.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+static void awb_m2_fill_chroma(esp_ipa_stats_t *stats, uint32_t counted, float rg, float bg)
+{
+    memset(stats, 0, sizeof(*stats));
+    stats->flags = IPA_STATS_FLAGS_AWB;
+    stats->awb_stats[0].counted = counted;
+    stats->awb_stats[0].sum_g = counted * 1000U;
+    stats->awb_stats[0].sum_r = (uint32_t)((double)stats->awb_stats[0].sum_g * (double)rg);
+    stats->awb_stats[0].sum_b = (uint32_t)((double)stats->awb_stats[0].sum_g * (double)bg);
+}
+
+/* Two ref boxes, one frame each. The first ready frame locks the fuller box.
+ * Later frames keep that zone until the other box has been the peak for
+ * max(leave_count, enter_count) frames. Both counts at 0 use the previous
+ * comparison instead of this absolute count. */
+static void awb_m2_run_zone_switch(uint32_t lct_leave, uint32_t lct_enter,
+                                   uint32_t mct_leave, uint32_t mct_enter,
+                                   uint32_t type_counter_max, uint32_t need)
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_awb_config_t awb;
+    static esp_ipa_awb_zone_t zones[2];
+    static esp_ipa_awb_ct_point_t refs[2];
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    const float lct_rg = 0.90f;
+    const float lct_bg = 0.40f;
+    const float mct_rg = 0.50f;
+    const float mct_bg = 0.50f;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->awb);
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&awb, base->awb, sizeof(awb));
+    memset(zones, 0, sizeof(zones));
+    memset(refs, 0, sizeof(refs));
+
+    zones[0].type = ESP_IPA_AWB_ZONE_LCT;
+    zones[0].rg_min = 0.80f;
+    zones[0].rg_max = 1.00f;
+    zones[0].bg_min = 0.30f;
+    zones[0].bg_max = 0.50f;
+    zones[0].leave_count = lct_leave;
+    zones[0].enter_count = lct_enter;
+    zones[0].enabled = true;
+    zones[1].type = ESP_IPA_AWB_ZONE_MCT;
+    zones[1].rg_min = 0.40f;
+    zones[1].rg_max = 0.60f;
+    zones[1].bg_min = 0.40f;
+    zones[1].bg_max = 0.60f;
+    zones[1].leave_count = mct_leave;
+    zones[1].enter_count = mct_enter;
+    zones[1].enabled = true;
+    refs[0].ct = 3000;
+    refs[0].rg = lct_rg;
+    refs[0].bg = lct_bg;
+    refs[0].radius = 0.05f;
+    refs[1].ct = 5000;
+    refs[1].rg = mct_rg;
+    refs[1].bg = mct_bg;
+    refs[1].radius = 0.05f;
+
+    awb.model = ESP_IPA_AWB_MODEL_2;
+    awb.enable_sub_win = false;
+    awb.startup_zone_enabled = false;
+    awb.min_counted = 10;
+    awb.min_red_gain_step = 0.05f;
+    awb.min_blue_gain_step = 0.05f;
+    awb.red_gain_scale = 1.0f;
+    awb.blue_gain_scale = 1.0f;
+    awb.new_w = 1.0f;
+    awb.prev_w = 0.0f;
+    awb.export_ct = true;
+    awb.zone_switch_count = 1;
+    awb.zone_switch_count_ratio = 1.5f;
+    awb.type_counter_max = type_counter_max;
+    awb.zones = zones;
+    awb.zones_count = 2;
+    awb.ref_points = refs;
+    awb.ref_points_count = 2;
+    cfg.awb = &awb;
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &s_esp_ipa_sensor, &metadata));
+
+    awb_m2_fill_chroma(&stats, 100, lct_rg, lct_bg);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
+
+    awb_m2_fill_chroma(&stats, 10, mct_rg, mct_bg);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f / lct_rg, metadata.red_gain);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f / lct_bg, metadata.blue_gain);
+    TEST_ASSERT_EQUAL_INT32(3000, esp_ipa_get_int32(handle->ipa_array[0], "ct"));
+
+    for (uint32_t i = 0; i < need; i++) {
+        if ((i % 2U) == 0U) {
+            awb_m2_fill_chroma(&stats, 10, lct_rg, lct_bg);
+        } else {
+            awb_m2_fill_chroma(&stats, 100, mct_rg, mct_bg);
+        }
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+        if (metadata.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG)) {
+            TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f / lct_rg, metadata.red_gain);
+            TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f / lct_bg, metadata.blue_gain);
+        }
+        TEST_ASSERT_EQUAL_INT32(3000, esp_ipa_get_int32(handle->ipa_array[0], "ct"));
+    }
+
+    if ((need % 2U) == 0U) {
+        awb_m2_fill_chroma(&stats, 10, lct_rg, lct_bg);
+    } else {
+        awb_m2_fill_chroma(&stats, 100, mct_rg, mct_bg);
+    }
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f / mct_rg, metadata.red_gain);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f / mct_bg, metadata.blue_gain);
+    TEST_ASSERT_EQUAL_INT32(5000, esp_ipa_get_int32(handle->ipa_array[0], "ct"));
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+TEST_CASE("AWB model_2 zone leave and enter counts", "[IPA]")
+{
+    /* leave 2 and enter 4: the switch waits for the larger one. */
+    awb_m2_run_zone_switch(2, 50, 50, 4, 1000, 4);
+}
+
+TEST_CASE("AWB model_2 omitted zone counts keep relative switch", "[IPA]")
+{
+    /* After the low-CT zone has 2 hits, the third higher-CT hit switches.
+     * type_counter_max stays 1000, so this is not the ceiling. */
+    awb_m2_run_zone_switch(0, 0, 0, 0, 1000, 3);
 }
 
 TEST_CASE("AWB model_2 optional startup zone", "[IPA]")
@@ -3194,12 +3399,14 @@ TEST_CASE("IR day/night switch", "[IPA][IR]")
     TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_IR, metadata.flags & IPA_METADATA_FLAGS_IR);
     TEST_ASSERT_FALSE(metadata.ir_enable);
 
-    /* Day: dark luma starts the switch to night. */
+    /* Dark luma publishes saturation, night color and the IR flag on this frame. */
     metadata.flags = 0;
     esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_IR, metadata.flags & IPA_METADATA_FLAGS_IR);
     TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
+    TEST_ASSERT_EQUAL_UINT32(0, metadata.saturation);
     {
         int mod_status = 1;
 
@@ -3209,18 +3416,27 @@ TEST_CASE("IR day/night switch", "[IPA][IR]")
         TEST_ASSERT_EQUAL_INT32(0, mod_status);
         TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_CCM_STATUS, &mod_status));
         TEST_ASSERT_EQUAL_INT32(0, mod_status);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_SAT_STATUS, &mod_status));
+        TEST_ASSERT_EQUAL_INT32(0, mod_status);
     }
     TEST_ASSERT_EQUAL_HEX32(0, memcmp(&metadata.awb, &model0.night_awb, sizeof(metadata.awb)));
     TEST_ASSERT_EQUAL_HEX32(0, memcmp(&metadata.ccm, &model0.night_ccm, sizeof(metadata.ccm)));
     TEST_ASSERT_EQUAL_FLOAT(model0.night_red_gain, metadata.red_gain);
     TEST_ASSERT_EQUAL_FLOAT(model0.night_blue_gain, metadata.blue_gain);
 
-    /* day_switch_night_time_us is 0: this frame only enters night. Bright stats are not judged. */
+    /* A zero wait enters night on the next frame. The lamp-on frame already set IR. */
     metadata.flags = 0;
+    metadata.ir_enable = false;
     esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 80.0f);
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
-    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_FALSE(metadata.ir_enable);
+
+    /* The previous frame only entered night. Bright stats are not judged until this frame. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
+    TEST_ASSERT_FALSE(metadata.ir_enable);
 
     /* Night: bright luma but AWB R is 0, stay in night. */
     stats.flags = IPA_STATS_FLAGS_AWB;
@@ -3229,7 +3445,7 @@ TEST_CASE("IR day/night switch", "[IPA][IR]")
     metadata.flags = 0;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
-    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_FALSE(metadata.ir_enable);
 
     /* Night: bright luma but AWB G is 0, stay in night. */
     stats.awb_stats[0].sum_r = 500;
@@ -3237,7 +3453,7 @@ TEST_CASE("IR day/night switch", "[IPA][IR]")
     metadata.flags = 0;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
-    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_FALSE(metadata.ir_enable);
 
     /* Night: bright luma and AWB R and G are non-zero leaves night. */
     stats.awb_stats[0].sum_r = 500;
@@ -3267,16 +3483,16 @@ TEST_CASE("IR day/night switch", "[IPA][IR]")
         TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_SAT_STATUS, &mod_status));
         TEST_ASSERT_EQUAL_INT32(1, mod_status);
         TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
-        TEST_ASSERT_EQUAL_INT32(-1, state->acc.sat.index);
         TEST_ASSERT_EQUAL_INT32(-1, state->acc.ccm.index);
         TEST_ASSERT_EQUAL_INT32(-1, state->ian.ct.index);
         TEST_ASSERT_EQUAL_UINT8(0, state->awb.range.valid);
         free(state);
     }
 
-    /* Day: dark luma starts the switch to night again. */
+    /* day_keep_time_us is 0, so this dark frame turns the lamp on. */
     metadata.flags = 0;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_IR, metadata.flags & IPA_METADATA_FLAGS_IR);
     TEST_ASSERT_TRUE(metadata.ir_enable);
 
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
@@ -3321,25 +3537,30 @@ TEST_CASE("IR day to night transition", "[IPA][IR]")
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
     TEST_ASSERT_FALSE(metadata.ir_enable);
 
-    /* Dark luma starts the switch to night. */
+    /* Dark luma publishes saturation and the IR flag together. Night-leave timing has not started. */
     esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
     metadata.flags = 0;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_IR, metadata.flags & IPA_METADATA_FLAGS_IR);
     TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
+    TEST_ASSERT_EQUAL_UINT32(0, metadata.saturation);
 
-    /* During the day-to-night transition, a bright scene is ignored. */
+    /* During the wait, a bright scene does not cancel the IR flag already published. */
     esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 80.0f);
     metadata.flags = 0;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
+    TEST_ASSERT_TRUE(metadata.ir_enable);
 
     usleep(model0.day_switch_night_time_us + 20000);
 
-    /* Transition elapsed: this frame only enters night. */
+    /* Wait elapsed: this frame enters night and does not write the IR flag again. */
     metadata.flags = 0;
+    metadata.ir_enable = false;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
-    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_FALSE(metadata.ir_enable);
 
     /* Bright luma and AWB R and G are non-zero leaves night. */
     stats.flags = IPA_STATS_FLAGS_AWB;
@@ -3429,6 +3650,11 @@ TEST_CASE("IR NIGHT_SWITCH_DAY snapshot keeps zero saturation", "[IPA][IR]")
     model0.night_luma_threshold = 50.0f;
     model0.night_keep_time_us = 400000;
     model0.night_switch_day_time_us = 600000;
+    model0.night_red_gain = 2.5f;
+    model0.night_blue_gain = 3.5f;
+    model0.night_ccm.matrix[0][0] = 0.25f;
+    model0.night_awb.green_min = 1;
+    model0.night_awb.green_max = 2;
     cfg.ir = &ir;
 
     sensor.cur_saturation = 123;
@@ -3439,31 +3665,26 @@ TEST_CASE("IR NIGHT_SWITCH_DAY snapshot keeps zero saturation", "[IPA][IR]")
     TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
     TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
 
-    /* Dark long enough to enter IR. Stop on the transition frame. */
+    /* Dark long enough to finish the wait and enter the night state.
+     * The IR flag was published when the wait started, not on this frame. */
     esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
     start_us = esp_timer_get_time();
     do {
         metadata.flags = 0;
         TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
-        if (metadata.flags & IPA_METADATA_FLAGS_IR) {
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+        if (state->ir.state == 2) { /* IR_STATE_NIGHT */
             break;
         }
         usleep(2000);
-    } while ((esp_timer_get_time() - start_us) < (int64_t)model0.day_keep_time_us + 100000);
-    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_IR, metadata.flags & IPA_METADATA_FLAGS_IR);
-    TEST_ASSERT_TRUE(metadata.ir_enable);
-    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
-    TEST_ASSERT_EQUAL_UINT32(0, metadata.saturation);
+    } while ((esp_timer_get_time() - start_us) <
+             (int64_t)model0.day_keep_time_us + model0.day_switch_night_time_us + 100000);
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_IR);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(1, state->ir.ir_enable);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, state->agc.prev_total_gain);
     TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_SAT_STATUS, &sat_status));
     TEST_ASSERT_EQUAL_INT32(0, sat_status);
-
-    /* Finish the day-to-night transition. */
-    start_us = esp_timer_get_time();
-    while ((esp_timer_get_time() - start_us) < (int64_t)model0.day_switch_night_time_us + 20000) {
-        metadata.flags = 0;
-        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
-        usleep(2000);
-    }
 
     /* Bright luma and AWB R and G are non-zero long enough to leave night. */
     stats.flags = IPA_STATS_FLAGS_AWB;
@@ -3490,6 +3711,18 @@ TEST_CASE("IR NIGHT_SWITCH_DAY snapshot keeps zero saturation", "[IPA][IR]")
     TEST_ASSERT_EQUAL_UINT8(0, state->ir.ir_enable);
     TEST_ASSERT_EQUAL_UINT8(3, state->ir.state); /* IR_STATE_NIGHT_SWITCH_DAY */
     TEST_ASSERT_EQUAL_UINT8(0, state->acc.sat.enable);
+    TEST_ASSERT_TRUE(state->modules & ESP_IPA_STATE_MOD_AGC);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, state->agc.prev_total_gain);
+    {
+        int awb_status = 0;
+
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AWB_G_STATUS, &awb_status));
+        if (base->awb && base->awb->model == ESP_IPA_AWB_MODEL_2) {
+            TEST_ASSERT_EQUAL_INT32(1, awb_status);
+        } else {
+            TEST_ASSERT_EQUAL_INT32(0, awb_status);
+        }
+    }
 
     memset(&restored, 0, sizeof(restored));
     TEST_ESP_OK(esp_ipa_pipeline_set_state(handle, state, &sensor, &restored));
@@ -3499,30 +3732,1191 @@ TEST_CASE("IR NIGHT_SWITCH_DAY snapshot keeps zero saturation", "[IPA][IR]")
     TEST_ASSERT_EQUAL_UINT32(0, restored.saturation);
     TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_SAT_STATUS, &sat_status));
     TEST_ASSERT_EQUAL_INT32(0, sat_status);
+    if (!base->awb || base->awb->model != ESP_IPA_AWB_MODEL_2) {
+        int awb_status = 1;
 
-    /* Night-to-day transition still running: grayscale must continue. */
+        TEST_ASSERT_EQUAL_FLOAT(model0.night_red_gain, restored.red_gain);
+        TEST_ASSERT_EQUAL_FLOAT(model0.night_blue_gain, restored.blue_gain);
+        TEST_ASSERT_EQUAL_FLOAT(0.25f, restored.ccm.matrix[0][0]);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_AWB, restored.flags & IPA_METADATA_FLAGS_AWB);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG,
+                                restored.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
+        TEST_ASSERT_EQUAL_UINT8(model0.night_awb.green_min, restored.awb.green_min);
+        TEST_ASSERT_EQUAL_UINT8(model0.night_awb.green_max, restored.awb.green_max);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AWB_G_STATUS, &awb_status));
+        TEST_ASSERT_EQUAL_INT32(0, awb_status);
+    }
+
+    /* Night-to-day transition still running: saturation stays stopped. */
     metadata.flags = 0;
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_ST);
     TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_SAT_STATUS, &sat_status));
     TEST_ASSERT_EQUAL_INT32(0, sat_status);
+    if (!base->awb || base->awb->model != ESP_IPA_AWB_MODEL_2) {
+        int awb_status = 1;
 
-    esp_ipa_set_int32(handle->ipa_array[0], "ct", 2000);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AWB_G_STATUS, &awb_status));
+        TEST_ASSERT_EQUAL_INT32(0, awb_status);
+    }
+
     start_us = esp_timer_get_time();
     do {
         metadata.flags = 0;
         TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
-        if (metadata.flags & IPA_METADATA_FLAGS_ST) {
-            break;
-        }
         usleep(2000);
     } while ((esp_timer_get_time() - start_us) < (int64_t)model0.night_switch_day_time_us + 100000);
-    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
-    TEST_ASSERT_EQUAL_UINT32(2, metadata.saturation);
+    /* Day is back, so saturation is running again. */
     TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_G_SAT_STATUS, &sat_status));
     TEST_ASSERT_EQUAL_INT32(1, sat_status);
+    {
+        int awb_status = 0;
+
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AWB_G_STATUS, &awb_status));
+        TEST_ASSERT_EQUAL_INT32(1, awb_status);
+    }
+
+    /* Hold color temperature and force one table publish. ct 2000 selects JSON value 2. */
+    sat_status = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_IAN_S_CT_STATUS, &sat_status));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_S_SAT_STATUS, &sat_status));
+    sat_status = 1;
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ACC_S_SAT_STATUS, &sat_status));
+    esp_ipa_set_int32(handle->ipa_array[0], "ct", 2000);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ST, metadata.flags & IPA_METADATA_FLAGS_ST);
+    TEST_ASSERT_EQUAL_UINT32(2, metadata.saturation);
 
     free(state);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+static void ir_fill_ae(esp_ipa_stats_t *stats, uint8_t luma)
+{
+    stats->flags = IPA_STATS_FLAGS_AE;
+    for (int i = 0; i < ISP_AE_REGIONS; i++) {
+        stats->ae_stats[i].luminance = luma;
+    }
+}
+
+TEST_CASE("AGC cleared anchor keeps the sensor gain below min step", "[IPA]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    esp_ipa_state_t *state;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.min_gain_step = 2.0f;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.gain_only = true;
+    agc.fixed_exposure_time = sensor.cur_exposure;
+    cfg.agc = &agc;
+
+    state = calloc(1, sizeof(*state));
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_RESET_TOTAL_GAIN, NULL));
+
+    ir_fill_ae(&stats, 49);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_GN);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, sensor.cur_gain, state->agc.prev_gain);
+    TEST_ASSERT_TRUE(state->agc.prev_total_gain > 0.0f);
+
+    ir_fill_ae(&stats, 20);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GN, metadata.flags & IPA_METADATA_FLAGS_GN);
+    TEST_ASSERT_TRUE(metadata.gain >= sensor.cur_gain + agc.min_gain_step);
+
+    free(state);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+TEST_CASE("ADN and AEN stop survives a new pipeline", "[IPA][ADN][AEN]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_pipeline_handle_t restored_pipe = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    esp_ipa_state_t *state;
+    int stopped = 0;
+    int adn_status = 1;
+    int aen_status = 1;
+
+    TEST_ASSERT_NOT_NULL(base);
+    state = calloc(1, sizeof(*state));
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ESP_OK(esp_ipa_pipeline_create(base, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ADN_S_STATUS, &stopped));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AEN_S_STATUS, &stopped));
+
+    sensor.cur_gain = 5.0f;
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 30.1f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & (IPA_METADATA_FLAGS_BF | IPA_METADATA_FLAGS_DM |
+                            IPA_METADATA_FLAGS_SH | IPA_METADATA_FLAGS_CN | IPA_METADATA_FLAGS_GAMMA));
+
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(0, state->adn.enable);
+    TEST_ASSERT_EQUAL_UINT8(0, state->aen.enable);
+    memset(&metadata, 0, sizeof(metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(handle, state, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ADN_G_STATUS, &adn_status));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AEN_G_STATUS, &aen_status));
+    TEST_ASSERT_EQUAL_INT(0, adn_status);
+    TEST_ASSERT_EQUAL_INT(0, aen_status);
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(base, &restored_pipe));
+    TEST_ESP_OK(esp_ipa_pipeline_init(restored_pipe, &sensor, &metadata));
+    adn_status = 1;
+    aen_status = 1;
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(restored_pipe, ESP_IPA_ADN_G_STATUS, &adn_status));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(restored_pipe, ESP_IPA_AEN_G_STATUS, &aen_status));
+    TEST_ASSERT_EQUAL_INT(1, adn_status);
+    TEST_ASSERT_EQUAL_INT(1, aen_status);
+    memset(&metadata, 0, sizeof(metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(restored_pipe, state, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(restored_pipe, ESP_IPA_ADN_G_STATUS, &adn_status));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(restored_pipe, ESP_IPA_AEN_G_STATUS, &aen_status));
+    TEST_ASSERT_EQUAL_INT(0, adn_status);
+    TEST_ASSERT_EQUAL_INT(0, aen_status);
+
+    free(state);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(restored_pipe));
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+TEST_CASE("IR night image gamma and LSC republish", "[IPA][IR]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_ir_config_t ir;
+    static esp_ipa_ir_model0_config_t model0;
+    static esp_ipa_denoising_bf_t night_bf;
+    static esp_ipa_demosaic_t night_demosaic;
+    static esp_ipa_gamma_t night_gamma;
+    static uint32_t night_contrast;
+    static const isp_lsc_gain_t night_gain[] = {{.val = 400}};
+    static esp_ipa_ir_lsc_t night_lsc = {
+        .disable_gain = 4.0f,
+        .width = 1080,
+        .height = 720,
+        .gain_r = night_gain,
+        .gain_gr = night_gain,
+        .gain_gb = night_gain,
+        .gain_b = night_gain,
+        .lsc_gain_array_size = 1,
+    };
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    uint8_t day_gamma;
+    uint32_t night_gr;
+    const uint32_t gamma_flags = IPA_GAMMA_FLAGS_RED | IPA_GAMMA_FLAGS_GREEN | IPA_GAMMA_FLAGS_BLUE;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->ir);
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&ir, base->ir, sizeof(ir));
+    TEST_ASSERT_NOT_NULL(ir.model0_param);
+    memcpy(&model0, ir.model0_param, sizeof(model0));
+    memset(&night_bf, 0, sizeof(night_bf));
+    memset(&night_demosaic, 0, sizeof(night_demosaic));
+    memset(&night_gamma, 0, sizeof(night_gamma));
+    night_bf.level = 200;
+    night_demosaic.gradient_ratio = 0.25f;
+    night_contrast = 7;
+    for (int i = 0; i < ISP_GAMMA_CURVE_POINTS_NUM; i++) {
+        night_gamma.red.y[i] = 200;
+        night_gamma.green.y[i] = 200;
+        night_gamma.blue.y[i] = 200;
+    }
+    model0.night_bf = &night_bf;
+    model0.night_demosaic = &night_demosaic;
+    model0.night_sharpen = NULL;
+    model0.night_gamma = &night_gamma;
+    model0.night_contrast = &night_contrast;
+    model0.night_lsc = &night_lsc;
+    model0.luma_env = "ir_env_luma";
+    model0.night_ir_factor = 1.0f;
+    model0.day_luma_threshold = 50.0f;
+    model0.day_keep_time_us = 0;
+    model0.day_switch_night_time_us = 0;
+    model0.night_luma_threshold = 50.0f;
+    model0.night_keep_time_us = 0;
+    model0.night_switch_day_time_us = 10000000;
+    ir.model0_param = &model0;
+    cfg.ir = &ir;
+
+    /* 50 Hz anti-flicker steps exposure by 10 ms. 28000 us would be
+     * rewritten and the snapshot gain would no longer equal cur_gain. */
+    sensor.cur_exposure = 20000;
+    sensor.cur_gain = 3.0f;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    day_gamma = metadata.gamma.red.y[0];
+    TEST_ASSERT_NOT_EQUAL(200, day_gamma);
+    /* Stay on the init gamma node so restore selects the cached day curve. */
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 10.1f);
+
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_EQUAL_UINT8(200, metadata.bf.level);
+    TEST_ASSERT_EQUAL_HEX32(gamma_flags, metadata.gamma.flags & gamma_flags);
+    TEST_ASSERT_EQUAL_UINT8(200, metadata.gamma.red.y[0]);
+    TEST_ASSERT_EQUAL_UINT8(200, metadata.gamma.green.y[0]);
+    TEST_ASSERT_EQUAL_UINT8(200, metadata.gamma.blue.y[0]);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, metadata.flags & IPA_METADATA_FLAGS_LSC);
+    TEST_ASSERT_TRUE(metadata.lsc.enable);
+    TEST_ASSERT_EQUAL_PTR(night_gain, metadata.lsc.gain_gr);
+    night_gr = metadata.lsc.gain_gr[0].val;
+    TEST_ASSERT_EQUAL_UINT32(400, night_gr);
+    {
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_pipeline_handle_t restored_pipe = NULL;
+        esp_ipa_metadata_t restored = {0};
+
+        TEST_ASSERT_NOT_NULL(state);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &restored_pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(restored_pipe, &sensor, &restored));
+        memset(&restored, 0, sizeof(restored));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(restored_pipe, state, &sensor, &restored));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, restored.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(restored.lsc.enable);
+        TEST_ASSERT_NOT_NULL(restored.lsc.gain_gr);
+        TEST_ASSERT_EQUAL_UINT32(night_gr, restored.lsc.gain_gr[0].val);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(restored_pipe));
+        /* Same handle: ACC restores the day table, then IR writes the night table again. */
+        memset(&restored, 0, sizeof(restored));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(handle, state, &sensor, &restored));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, restored.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(restored.lsc.enable);
+        TEST_ASSERT_EQUAL_UINT32(night_gr, restored.lsc.gain_gr[0].val);
+        free(state);
+    }
+
+    /* No AE stats, so AGC does not set GN. LSC uses sensor.cur_gain. */
+    sensor.cur_gain = 5.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_GN);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, metadata.flags & IPA_METADATA_FLAGS_LSC);
+    TEST_ASSERT_FALSE(metadata.lsc.enable);
+    {
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_pipeline_handle_t restored_pipe = NULL;
+        esp_ipa_metadata_t restored = {0};
+        esp_ipa_sensor_t other = sensor;
+
+        TEST_ASSERT_NOT_NULL(state);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+        /* This pipeline was initialized at gain 3. Poking cur_gain does not
+         * change the snapshot gain AGC will publish. */
+        TEST_ASSERT_EQUAL_FLOAT(3.0f, state->agc.prev_gain);
+        other.cur_gain = 1.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &restored_pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(restored_pipe, &other, &restored));
+        memset(&restored, 0, sizeof(restored));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(restored_pipe, state, &other, &restored));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GN, restored.flags & IPA_METADATA_FLAGS_GN);
+        TEST_ASSERT_EQUAL_FLOAT(3.0f, restored.gain);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, restored.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(restored.lsc.enable);
+        TEST_ASSERT_EQUAL_UINT32(night_gr, restored.lsc.gain_gr[0].val);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(restored_pipe));
+        free(state);
+    }
+    {
+        esp_ipa_pipeline_handle_t src = NULL;
+        esp_ipa_pipeline_handle_t dst = NULL;
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_sensor_t high = s_esp_ipa_sensor;
+        esp_ipa_sensor_t low = s_esp_ipa_sensor;
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_metadata_t restored = {0};
+
+        TEST_ASSERT_NOT_NULL(state);
+        high.cur_exposure = 20000;
+        low.cur_exposure = 20000;
+        high.cur_gain = 5.0f;
+        low.cur_gain = 1.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &src));
+        TEST_ESP_OK(esp_ipa_pipeline_init(src, &high, &meta));
+        esp_ipa_set_float(src->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(src, &stats, &high, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(src, &stats, &high, &meta));
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(src, &high, state));
+        TEST_ASSERT_EQUAL_FLOAT(5.0f, state->agc.prev_gain);
+        /* lsc_night_off is already set. set_state must still publish enable false. */
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(src, state, &high, &meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GN, meta.flags & IPA_METADATA_FLAGS_GN);
+        TEST_ASSERT_EQUAL_FLOAT(5.0f, meta.gain);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &dst));
+        TEST_ESP_OK(esp_ipa_pipeline_init(dst, &low, &restored));
+        memset(&restored, 0, sizeof(restored));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(dst, state, &low, &restored));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GN, restored.flags & IPA_METADATA_FLAGS_GN);
+        TEST_ASSERT_EQUAL_FLOAT(5.0f, restored.gain);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, restored.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_FALSE(restored.lsc.enable);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(dst));
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(src));
+        free(state);
+    }
+
+    sensor.cur_gain = 3.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, metadata.flags & IPA_METADATA_FLAGS_LSC);
+    TEST_ASSERT_TRUE(metadata.lsc.enable);
+    TEST_ASSERT_EQUAL_PTR(night_gain, metadata.lsc.gain_gr);
+    TEST_ASSERT_EQUAL_UINT32(night_gr, metadata.lsc.gain_gr[0].val);
+
+    stats.flags = IPA_STATS_FLAGS_AWB;
+    stats.awb_stats[0].sum_r = 500;
+    stats.awb_stats[0].sum_g = 500;
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 80.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_FALSE(metadata.ir_enable);
+    /* The IR-CUT wait is still night. Replaced blocks stay stopped. */
+    {
+        int bf_run = 1;
+        int dm_run = 1;
+        int gamma_run = 1;
+        int contrast_run = 1;
+
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & (IPA_METADATA_FLAGS_BF | IPA_METADATA_FLAGS_DM |
+                                IPA_METADATA_FLAGS_CN | IPA_METADATA_FLAGS_GAMMA));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ADN_G_BF_STATUS, &bf_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_ADN_G_DM_STATUS, &dm_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AEN_G_GAMMA_STATUS, &gamma_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AEN_G_CONTRAST_STATUS, &contrast_run));
+        TEST_ASSERT_EQUAL_INT(0, bf_run);
+        TEST_ASSERT_EQUAL_INT(0, dm_run);
+        TEST_ASSERT_EQUAL_INT(0, gamma_run);
+        TEST_ASSERT_EQUAL_INT(0, contrast_run);
+    }
+    /* A new pipeline has day registers from init. Restore writes the night image and keeps the lamp off. */
+    {
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_pipeline_handle_t restored_pipe = NULL;
+        esp_ipa_metadata_t restored = {0};
+        int bf_run = 1;
+
+        TEST_ASSERT_NOT_NULL(state);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+        TEST_ASSERT_EQUAL_UINT8(0, state->ir.ir_enable);
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &restored_pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(restored_pipe, &sensor, &restored));
+        memset(&restored, 0, sizeof(restored));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(restored_pipe, state, &sensor, &restored));
+        TEST_ASSERT_FALSE(restored.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_BF, restored.flags & IPA_METADATA_FLAGS_BF);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_DM, restored.flags & IPA_METADATA_FLAGS_DM);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CN, restored.flags & IPA_METADATA_FLAGS_CN);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GAMMA, restored.flags & IPA_METADATA_FLAGS_GAMMA);
+        /* night_sharpen is omitted, so AEN still publishes the day sharpen. */
+        TEST_ASSERT_NOT_NULL(cfg.aen);
+        TEST_ASSERT_NOT_NULL(cfg.aen->sharpen_table);
+        TEST_ASSERT_TRUE(state->aen.sharpen.index >= 0);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_SH, restored.flags & IPA_METADATA_FLAGS_SH);
+        TEST_ASSERT_EQUAL_UINT8(cfg.aen->sharpen_table[state->aen.sharpen.index].sharpen.h_thresh,
+                                restored.sharpen.h_thresh);
+        TEST_ASSERT_EQUAL_UINT8(200, restored.bf.level);
+        TEST_ASSERT_EQUAL_UINT8(200, restored.gamma.red.y[0]);
+        TEST_ASSERT_EQUAL_UINT32(7, restored.contrast);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(restored_pipe, ESP_IPA_ADN_G_BF_STATUS, &bf_run));
+        TEST_ASSERT_EQUAL_INT(0, bf_run);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(restored_pipe));
+        free(state);
+    }
+    /* Entering day starts the replaced blocks. The next process writes the day tables. */
+    model0.night_switch_day_time_us = 0;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_BF, metadata.flags & IPA_METADATA_FLAGS_BF);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_DM, metadata.flags & IPA_METADATA_FLAGS_DM);
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_SH);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CN, metadata.flags & IPA_METADATA_FLAGS_CN);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GAMMA, metadata.flags & IPA_METADATA_FLAGS_GAMMA);
+    TEST_ASSERT_NOT_EQUAL(200, metadata.bf.level);
+    TEST_ASSERT_NOT_EQUAL(7, metadata.contrast);
+    TEST_ASSERT_EQUAL_UINT8(3, metadata.sharpen.h_thresh);
+    TEST_ASSERT_EQUAL_UINT8(day_gamma, metadata.gamma.red.y[0]);
+    TEST_ASSERT_EQUAL_UINT8(day_gamma, metadata.gamma.green.y[0]);
+    TEST_ASSERT_EQUAL_UINT8(day_gamma, metadata.gamma.blue.y[0]);
+    TEST_ASSERT_EQUAL_HEX32(gamma_flags, metadata.gamma.flags & gamma_flags);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+
+    /* AGC can request a gain above disable_gain while the sensor step stays below it. */
+    {
+        static esp_ipa_agc_config_t agc;
+        static esp_ipa_ir_lsc_t step_lsc = {
+            .disable_gain = 4.02f,
+            .width = 1080,
+            .height = 720,
+            .gain_r = night_gain,
+            .gain_gr = night_gain,
+            .gain_gb = night_gain,
+            .gain_b = night_gain,
+            .lsc_gain_array_size = 1,
+        };
+        esp_ipa_ir_model0_config_t step_model = model0;
+        esp_ipa_pipeline_handle_t pipe = NULL;
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_stats_t ae = {0};
+        esp_ipa_sensor_t step_sensor = s_esp_ipa_sensor;
+
+        TEST_ASSERT_NOT_NULL(base->agc);
+        memcpy(&agc, base->agc, sizeof(agc));
+        agc.min_gain_step = 0.0001f;
+        agc.exposure_frame_delay = 0;
+        agc.gain_frame_delay = 0;
+        agc.luma_pwl_enable = false;
+        agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+        agc.gain_only = true;
+        step_sensor.cur_exposure = 20000;
+        step_sensor.cur_gain = 4.0f;
+        agc.fixed_exposure_time = step_sensor.cur_exposure;
+        step_model.night_lsc = &step_lsc;
+        step_model.day_keep_time_us = 0;
+        step_model.day_switch_night_time_us = 0;
+        ir.model0_param = &step_model;
+        cfg.ir = &ir;
+        cfg.agc = &agc;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(pipe, &step_sensor, &meta));
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 10.0f);
+        ir_fill_ae(&ae, 20);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &ae, &step_sensor, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &ae, &step_sensor, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GN, meta.flags & IPA_METADATA_FLAGS_GN);
+        TEST_ASSERT_TRUE(meta.gain >= step_lsc.disable_gain);
+        TEST_ASSERT_TRUE(step_sensor.cur_gain < step_lsc.disable_gain);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(meta.lsc.enable);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(pipe));
+        ir.model0_param = &model0;
+        cfg.agc = base->agc;
+    }
+
+    /* ACC turned LSC off. The night table is still the one IR publishes. */
+    {
+        static esp_ipa_acc_config_t acc;
+        static esp_ipa_ir_lsc_t off_lsc = {
+            .disable_gain = 10.0f,
+            .width = 1080,
+            .height = 720,
+            .gain_r = night_gain,
+            .gain_gr = night_gain,
+            .gain_gb = night_gain,
+            .gain_b = night_gain,
+            .lsc_gain_array_size = 1,
+        };
+        esp_ipa_ir_model0_config_t off_model = model0;
+        esp_ipa_pipeline_handle_t src = NULL;
+        esp_ipa_pipeline_handle_t dst = NULL;
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_metadata_t restored = {0};
+        esp_ipa_stats_t quiet = {0};
+        esp_ipa_sensor_t low = s_esp_ipa_sensor;
+        esp_ipa_sensor_t high = s_esp_ipa_sensor;
+
+        TEST_ASSERT_NOT_NULL(base->acc);
+        TEST_ASSERT_NOT_NULL(state);
+        memcpy(&acc, base->acc, sizeof(acc));
+        acc.lsc_disable_gain = 2.0f;
+        off_model.night_lsc = &off_lsc;
+        off_model.day_keep_time_us = 0;
+        off_model.day_switch_night_time_us = 0;
+        off_model.luma_env = "ir_env_luma";
+        ir.model0_param = &off_model;
+        cfg.ir = &ir;
+        cfg.acc = &acc;
+        low.cur_exposure = 20000;
+        high.cur_exposure = 20000;
+        low.cur_gain = 1.0f;
+        high.cur_gain = 3.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &src));
+        TEST_ESP_OK(esp_ipa_pipeline_init(src, &low, &meta));
+        esp_ipa_set_int32(src->ipa_array[0], "ct", 1000);
+        esp_ipa_set_float(src->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(src, &quiet, &low, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(src, &quiet, &low, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        esp_ipa_set_int32(src->ipa_array[0], "ct", 1000);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(src, &quiet, &high, &meta));
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(src, &high, state));
+        TEST_ASSERT_TRUE(state->acc.lsc.disabled);
+        TEST_ASSERT_TRUE(state->ir.ir_enable);
+        TEST_ASSERT_TRUE(state->agc.prev_gain < off_lsc.disable_gain);
+
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(src, state, &high, &meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(meta.lsc.enable);
+        TEST_ASSERT_EQUAL_PTR(night_gain, meta.lsc.gain_gr);
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &dst));
+        TEST_ESP_OK(esp_ipa_pipeline_init(dst, &low, &restored));
+        memset(&restored, 0, sizeof(restored));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(dst, state, &low, &restored));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, restored.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(restored.lsc.enable);
+        TEST_ASSERT_EQUAL_PTR(night_gain, restored.lsc.gain_gr);
+
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(dst));
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(src));
+        free(state);
+        ir.model0_param = &model0;
+        cfg.acc = base->acc;
+    }
+
+    /* A night table calibrated for another resolution is not published. */
+    {
+        esp_ipa_ir_lsc_t other = night_lsc;
+        esp_ipa_ir_model0_config_t other_model = model0;
+        esp_ipa_pipeline_handle_t pipe = NULL;
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_stats_t quiet = {0};
+        esp_ipa_sensor_t here = s_esp_ipa_sensor;
+
+        other.width = 1920;
+        other.height = 1080;
+        other_model.night_lsc = &other;
+        other_model.day_keep_time_us = 0;
+        other_model.day_switch_night_time_us = 0;
+        other_model.luma_env = "ir_env_luma";
+        ir.model0_param = &other_model;
+        cfg.ir = &ir;
+        here.cur_exposure = 20000;
+        here.cur_gain = 1.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(pipe, &here, &meta));
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &quiet, &here, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &quiet, &here, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_TRUE(meta.lsc.gain_gr != night_gain);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(pipe));
+        ir.model0_param = &model0;
+    }
+
+    /* ACC disabled LSC before night. Leaving night must publish enable false. */
+    {
+        static esp_ipa_acc_config_t acc;
+        static esp_ipa_ir_lsc_t leave_lsc = {
+            .disable_gain = 10.0f,
+            .width = 1080,
+            .height = 720,
+            .gain_r = night_gain,
+            .gain_gr = night_gain,
+            .gain_gb = night_gain,
+            .gain_b = night_gain,
+            .lsc_gain_array_size = 1,
+        };
+        esp_ipa_ir_model0_config_t leave_model = model0;
+        esp_ipa_pipeline_handle_t pipe = NULL;
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_stats_t quiet = {0};
+        esp_ipa_sensor_t sensor_now = s_esp_ipa_sensor;
+        const isp_lsc_gain_t *day_gain = NULL;
+
+        TEST_ASSERT_NOT_NULL(base->acc);
+        memcpy(&acc, base->acc, sizeof(acc));
+        acc.lsc_disable_gain = 2.0f;
+        leave_model.night_lsc = &leave_lsc;
+        leave_model.day_keep_time_us = 0;
+        leave_model.day_switch_night_time_us = 0;
+        leave_model.night_keep_time_us = 0;
+        leave_model.luma_env = "ir_env_luma";
+        ir.model0_param = &leave_model;
+        cfg.ir = &ir;
+        cfg.acc = &acc;
+        sensor_now.cur_exposure = 20000;
+        sensor_now.cur_gain = 1.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(pipe, &sensor_now, &meta));
+        if ((meta.flags & IPA_METADATA_FLAGS_LSC) && meta.lsc.enable) {
+            day_gain = meta.lsc.gain_r;
+        }
+        esp_ipa_set_int32(pipe->ipa_array[0], "ct", 1000);
+        sensor_now.cur_gain = 3.0f;
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 80.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &quiet, &sensor_now, &meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &quiet, &sensor_now, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &quiet, &sensor_now, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_PTR(night_gain, meta.lsc.gain_gr);
+        quiet.flags = IPA_STATS_FLAGS_AWB;
+        quiet.awb_stats[0].sum_r = 500;
+        quiet.awb_stats[0].sum_g = 500;
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 80.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &quiet, &sensor_now, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+        if (day_gain) {
+            TEST_ASSERT_TRUE(meta.lsc.gain_r != day_gain);
+        }
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(pipe));
+        ir.model0_param = &model0;
+        cfg.acc = base->acc;
+    }
+
+    /* Lamp-off snapshot with ACC LSC disabled stays off on a new pipeline and on one still holding the night table. */
+    {
+        static esp_ipa_acc_config_t acc_off;
+        static esp_ipa_ir_lsc_t snap_lsc = {
+            .disable_gain = 10.0f,
+            .width = 1080,
+            .height = 720,
+            .gain_r = night_gain,
+            .gain_gr = night_gain,
+            .gain_gb = night_gain,
+            .gain_b = night_gain,
+            .lsc_gain_array_size = 1,
+        };
+        esp_ipa_ir_model0_config_t snap_model = model0;
+        esp_ipa_pipeline_handle_t covered = NULL;
+        esp_ipa_pipeline_handle_t source = NULL;
+        esp_ipa_pipeline_handle_t fresh = NULL;
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_stats_t quiet = {0};
+        esp_ipa_stats_t awake = {0};
+        esp_ipa_sensor_t low = s_esp_ipa_sensor;
+        esp_ipa_sensor_t high = s_esp_ipa_sensor;
+        const isp_lsc_gain_t *day_gain = NULL;
+
+        TEST_ASSERT_NOT_NULL(state);
+        TEST_ASSERT_NOT_NULL(base->acc);
+        memcpy(&acc_off, base->acc, sizeof(acc_off));
+        acc_off.lsc_disable_gain = 2.0f;
+        snap_model.night_lsc = &snap_lsc;
+        snap_model.day_keep_time_us = 0;
+        snap_model.day_switch_night_time_us = 0;
+        snap_model.night_keep_time_us = 0;
+        snap_model.night_switch_day_time_us = 10000000;
+        snap_model.luma_env = "ir_env_luma";
+        ir.model0_param = &snap_model;
+        cfg.ir = &ir;
+        cfg.acc = &acc_off;
+        low.cur_exposure = 20000;
+        low.cur_gain = 1.0f;
+        high.cur_exposure = 20000;
+        high.cur_gain = 3.0f;
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &covered));
+        TEST_ESP_OK(esp_ipa_pipeline_init(covered, &low, &meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(meta.lsc.enable);
+        day_gain = meta.lsc.gain_r;
+        TEST_ASSERT_NOT_NULL(day_gain);
+        esp_ipa_set_int32(covered->ipa_array[0], "ct", 1000);
+        esp_ipa_set_float(covered->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(covered, &quiet, &low, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(covered, &quiet, &low, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_PTR(night_gain, meta.lsc.gain_gr);
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &source));
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_init(source, &high, &meta));
+        esp_ipa_set_int32(source->ipa_array[0], "ct", 1000);
+        esp_ipa_set_float(source->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(source, &quiet, &high, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(source, &quiet, &high, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        awake.flags = IPA_STATS_FLAGS_AWB;
+        awake.awb_stats[0].sum_r = 500;
+        awake.awb_stats[0].sum_g = 500;
+        esp_ipa_set_float(source->ipa_array[0], "ir_env_luma", 80.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(source, &awake, &high, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(source, &high, state));
+        TEST_ASSERT_EQUAL_UINT8(0, state->ir.ir_enable);
+        TEST_ASSERT_TRUE(state->acc.lsc.disabled);
+
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(covered, state, &high, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+        TEST_ASSERT_TRUE(meta.lsc.gain_r != day_gain);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(covered, &quiet, &high, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+        TEST_ASSERT_TRUE(meta.lsc.gain_r != day_gain);
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &fresh));
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_init(fresh, &low, &meta));
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(fresh, state, &high, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(fresh, &quiet, &high, &meta));
+        TEST_ASSERT_FALSE(meta.lsc.enable);
+
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(fresh));
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(source));
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(covered));
+        free(state);
+        ir.model0_param = &model0;
+        cfg.acc = base->acc;
+    }
+
+    /* A day snapshot saved at init still carries the default LSC table. */
+    {
+        esp_ipa_pipeline_handle_t source = NULL;
+        esp_ipa_pipeline_handle_t covered = NULL;
+        esp_ipa_pipeline_handle_t fresh = NULL;
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+        esp_ipa_metadata_t meta = {0};
+        esp_ipa_stats_t quiet = {0};
+        esp_ipa_sensor_t low = s_esp_ipa_sensor;
+        esp_ipa_ir_model0_config_t day_model = model0;
+        const isp_lsc_gain_t *day_gain = NULL;
+
+        TEST_ASSERT_NOT_NULL(state);
+        low.cur_exposure = 20000;
+        low.cur_gain = 1.0f;
+        day_model.day_keep_time_us = 0;
+        day_model.day_switch_night_time_us = 0;
+        day_model.luma_env = "ir_env_luma";
+        ir.model0_param = &day_model;
+        cfg.ir = &ir;
+        cfg.acc = base->acc;
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &source));
+        TEST_ESP_OK(esp_ipa_pipeline_init(source, &low, &meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(meta.lsc.enable);
+        day_gain = meta.lsc.gain_r;
+        TEST_ASSERT_NOT_NULL(day_gain);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(source, &low, state));
+        TEST_ASSERT_EQUAL_UINT8(0, state->ir.ir_enable);
+        TEST_ASSERT_FALSE(state->acc.lsc.disabled);
+        TEST_ASSERT_EQUAL_UINT8(1, state->acc.lsc.published);
+        TEST_ASSERT_EQUAL_INT(-1, state->acc.lsc.gain_index);
+        TEST_ASSERT_EQUAL_INT(-1, state->acc.lsc.ct_index);
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &covered));
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_init(covered, &low, &meta));
+        esp_ipa_set_float(covered->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(covered, &quiet, &low, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(covered, &quiet, &low, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_PTR(night_gain, meta.lsc.gain_gr);
+
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(covered, state, &low, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(meta.lsc.enable);
+        TEST_ASSERT_EQUAL_PTR(day_gain, meta.lsc.gain_r);
+        esp_ipa_set_float(covered->ipa_array[0], "ir_env_luma", 80.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(covered, &quiet, &low, &meta));
+        TEST_ASSERT_FALSE(meta.ir_enable);
+        TEST_ASSERT_TRUE(meta.lsc.gain_r != night_gain);
+        TEST_ASSERT_FALSE((meta.flags & IPA_METADATA_FLAGS_LSC) && !meta.lsc.enable);
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &fresh));
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_init(fresh, &low, &meta));
+        memset(&meta, 0, sizeof(meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(fresh, state, &low, &meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_LSC, meta.flags & IPA_METADATA_FLAGS_LSC);
+        TEST_ASSERT_TRUE(meta.lsc.enable);
+        TEST_ASSERT_EQUAL_PTR(day_gain, meta.lsc.gain_r);
+
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(fresh));
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(covered));
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(source));
+        free(state);
+        ir.model0_param = &model0;
+    }
+
+    /* Contrast is night. Sharpen, gamma, Bayer filter and demosaic keep following their tables. */
+    {
+        static uint32_t only_contrast = 9;
+        esp_ipa_ir_model0_config_t only = model0;
+        esp_ipa_pipeline_handle_t pipe = NULL;
+        esp_ipa_metadata_t meta = {0};
+        int bf_run = 0;
+        int dm_run = 0;
+        int sharpen_run = 0;
+        int gamma_run = 0;
+        int contrast_run = 0;
+
+        only.night_bf = NULL;
+        only.night_demosaic = NULL;
+        only.night_sharpen = NULL;
+        only.night_gamma = NULL;
+        only.night_contrast = &only_contrast;
+        ir.model0_param = &only;
+        cfg.ir = &ir;
+        sensor.cur_exposure = 20000;
+        sensor.cur_gain = 1.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(pipe, &sensor, &meta));
+        esp_ipa_set_float(pipe->ipa_array[0], "dummy_gamma_luma", 10.1f);
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &stats, &sensor, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &stats, &sensor, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CN, meta.flags & IPA_METADATA_FLAGS_CN);
+        TEST_ASSERT_EQUAL_UINT32(9, meta.contrast);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_ADN_G_BF_STATUS, &bf_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_ADN_G_DM_STATUS, &dm_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_AEN_G_SHARPEN_STATUS, &sharpen_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_AEN_G_GAMMA_STATUS, &gamma_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_AEN_G_CONTRAST_STATUS, &contrast_run));
+        TEST_ASSERT_EQUAL_INT(1, bf_run);
+        TEST_ASSERT_EQUAL_INT(1, dm_run);
+        TEST_ASSERT_EQUAL_INT(1, sharpen_run);
+        TEST_ASSERT_EQUAL_INT(1, gamma_run);
+        TEST_ASSERT_EQUAL_INT(0, contrast_run);
+
+        sensor.cur_gain = 3.0f;
+        esp_ipa_set_float(pipe->ipa_array[0], "dummy_gamma_luma", 20.1f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &stats, &sensor, &meta));
+        TEST_ASSERT_EQUAL_UINT32(9, meta.contrast);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_BF, meta.flags & IPA_METADATA_FLAGS_BF);
+        TEST_ASSERT_EQUAL_UINT8(3, meta.bf.level);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_DM, meta.flags & IPA_METADATA_FLAGS_DM);
+        TEST_ASSERT_EQUAL_FLOAT(3.0f, meta.demosaic.gradient_ratio);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_SH, meta.flags & IPA_METADATA_FLAGS_SH);
+        TEST_ASSERT_EQUAL_UINT8(3, meta.sharpen.h_thresh);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GAMMA, meta.flags & IPA_METADATA_FLAGS_GAMMA);
+        TEST_ASSERT_EQUAL_UINT8(16, meta.gamma.red.y[0]);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(pipe));
+    }
+
+    /* Bayer filter is night. Demosaic still follows the gain table. */
+    {
+        static esp_ipa_denoising_bf_t only_bf;
+        esp_ipa_ir_model0_config_t only = model0;
+        esp_ipa_pipeline_handle_t pipe = NULL;
+        esp_ipa_metadata_t meta = {0};
+        int bf_run = 1;
+        int dm_run = 0;
+
+        memset(&only_bf, 0, sizeof(only_bf));
+        only_bf.level = 200;
+        only.night_bf = &only_bf;
+        only.night_demosaic = NULL;
+        only.night_sharpen = NULL;
+        only.night_gamma = NULL;
+        only.night_contrast = NULL;
+        ir.model0_param = &only;
+        cfg.ir = &ir;
+        sensor.cur_exposure = 20000;
+        sensor.cur_gain = 1.0f;
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(pipe, &sensor, &meta));
+        esp_ipa_set_float(pipe->ipa_array[0], "ir_env_luma", 10.0f);
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &stats, &sensor, &meta));
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &stats, &sensor, &meta));
+        TEST_ASSERT_TRUE(meta.ir_enable);
+        TEST_ASSERT_EQUAL_UINT8(200, meta.bf.level);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_ADN_G_BF_STATUS, &bf_run));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(pipe, ESP_IPA_ADN_G_DM_STATUS, &dm_run));
+        TEST_ASSERT_EQUAL_INT(0, bf_run);
+        TEST_ASSERT_EQUAL_INT(1, dm_run);
+
+        sensor.cur_gain = 3.0f;
+        meta.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(pipe, &stats, &sensor, &meta));
+        TEST_ASSERT_EQUAL_UINT8(200, meta.bf.level);
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_DM, meta.flags & IPA_METADATA_FLAGS_DM);
+        TEST_ASSERT_EQUAL_FLOAT(3.0f, meta.demosaic.gradient_ratio);
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(pipe));
+    }
+}
+
+TEST_CASE("IR NIGHT_SWITCH_DAY restore keeps model 2 day AWB", "[IPA][IR]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_ir_config_t ir;
+    static esp_ipa_ir_model0_config_t model0;
+    static esp_ipa_awb_config_t awb;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_metadata_t restored = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    esp_ipa_state_t *state;
+    float day_gain;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->ir);
+    TEST_ASSERT_NOT_NULL(base->awb);
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&ir, base->ir, sizeof(ir));
+    memcpy(&awb, base->awb, sizeof(awb));
+    TEST_ASSERT_NOT_NULL(ir.model0_param);
+    memcpy(&model0, ir.model0_param, sizeof(model0));
+    awb.model = ESP_IPA_AWB_MODEL_2;
+    awb.min_counted = 10;
+    model0.luma_env = "ir_env_luma";
+    model0.night_ir_factor = 1.0f;
+    model0.day_luma_threshold = 50.0f;
+    model0.day_keep_time_us = 0;
+    model0.day_switch_night_time_us = 0;
+    model0.night_luma_threshold = 50.0f;
+    model0.night_keep_time_us = 0;
+    model0.night_switch_day_time_us = 10000000;
+    model0.night_red_gain = 2.5f;
+    model0.night_blue_gain = 3.5f;
+    model0.night_ccm.matrix[0][0] = 0.25f;
+    model0.night_awb.green_min = 1;
+    model0.night_awb.green_max = 2;
+    ir.model0_param = &model0;
+    cfg.ir = &ir;
+    cfg.awb = &awb;
+
+    state = calloc(1, sizeof(*state));
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_TRUE(metadata.ir_enable);
+
+    stats.flags = IPA_STATS_FLAGS_AWB;
+    stats.awb_stats[0].counted = 0;
+    stats.awb_stats[0].sum_r = 500;
+    stats.awb_stats[0].sum_g = 500;
+    stats.awb_stats[0].sum_b = 500;
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 80.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_FALSE(metadata.ir_enable);
+
+    stats.awb_stats[0].counted = 1;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_AWB, metadata.flags & IPA_METADATA_FLAGS_AWB);
+    TEST_ASSERT_EQUAL_UINT8(awb.range.green_max, metadata.awb.green_max);
+
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(0, state->awb.gain.valid);
+    memset(&restored, 0, sizeof(restored));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(handle, state, &sensor, &restored));
+    TEST_ASSERT_EQUAL_UINT32(0, restored.saturation);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, restored.ccm.matrix[0][0]);
+    TEST_ASSERT_EQUAL_HEX32(0, restored.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_AWB, restored.flags & IPA_METADATA_FLAGS_AWB);
+    TEST_ASSERT_EQUAL_UINT8(awb.range.green_max, restored.awb.green_max);
+    TEST_ASSERT_NOT_EQUAL(0, memcmp(&restored.awb, &model0.night_awb, sizeof(restored.awb)));
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_AWB, metadata.flags & IPA_METADATA_FLAGS_AWB);
+    TEST_ASSERT_EQUAL_UINT8(awb.range.green_max, metadata.awb.green_max);
+
+    stats.awb_stats[0].counted = 100;
+    stats.awb_stats[0].sum_r = 1000;
+    stats.awb_stats[0].sum_g = 1000;
+    stats.awb_stats[0].sum_b = 1000;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_RG, metadata.flags & IPA_METADATA_FLAGS_RG);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_BG, metadata.flags & IPA_METADATA_FLAGS_BG);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.0f, metadata.red_gain);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.0f, metadata.blue_gain);
+    day_gain = metadata.red_gain;
+
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(1, state->awb.gain.valid);
+    memset(&restored, 0, sizeof(restored));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(handle, state, &sensor, &restored));
+    TEST_ASSERT_EQUAL_UINT32(0, restored.saturation);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, restored.ccm.matrix[0][0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, day_gain, restored.red_gain);
+    TEST_ASSERT_NOT_EQUAL(0, memcmp(&restored.awb, &model0.night_awb, sizeof(restored.awb)));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_AWB, restored.flags & IPA_METADATA_FLAGS_AWB);
+
+    free(state);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+TEST_CASE("IR DAY restore keeps model 2 global AWB", "[IPA][IR]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_ir_config_t ir;
+    static esp_ipa_ir_model0_config_t model0;
+    static esp_ipa_awb_config_t awb;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_pipeline_handle_t restored_pipe = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_metadata_t restored = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    esp_ipa_state_t *state;
+    float ref_rg_max;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->ir);
+    TEST_ASSERT_NOT_NULL(base->awb);
+    TEST_ASSERT_NOT_NULL(base->awb->ref_points);
+    TEST_ASSERT_TRUE(base->awb->ref_points_count > 0);
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&ir, base->ir, sizeof(ir));
+    memcpy(&awb, base->awb, sizeof(awb));
+    TEST_ASSERT_NOT_NULL(ir.model0_param);
+    memcpy(&model0, ir.model0_param, sizeof(model0));
+    awb.model = ESP_IPA_AWB_MODEL_2;
+    awb.min_counted = 10;
+    awb.zone_switch_count = 4;
+    awb.red_gain_scale = 1.0f;
+    awb.blue_gain_scale = 1.0f;
+    model0.luma_env = "ir_env_luma";
+    model0.night_ir_factor = 1.0f;
+    model0.day_luma_threshold = 50.0f;
+    model0.day_keep_time_us = 0;
+    model0.day_switch_night_time_us = 0;
+    model0.night_luma_threshold = 50.0f;
+    model0.night_keep_time_us = 0;
+    model0.night_switch_day_time_us = 0;
+    ir.model0_param = &model0;
+    cfg.ir = &ir;
+    cfg.awb = &awb;
+    ref_rg_max = fminf(awb.range.rg_max, awb.ref_points[0].rg + awb.ref_points[0].radius);
+
+    state = calloc(1, sizeof(*state));
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_TRUE(metadata.ir_enable);
+
+    stats.flags = IPA_STATS_FLAGS_AWB;
+    stats.awb_stats[0].counted = 1;
+    stats.awb_stats[0].sum_r = 500;
+    stats.awb_stats[0].sum_g = 500;
+    stats.awb_stats[0].sum_b = 500;
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 80.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_FALSE(metadata.ir_enable);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(0, state->ir.state); /* IR_STATE_DAY */
+    TEST_ASSERT_EQUAL_UINT8(0, state->awb.gain.valid);
+    TEST_ASSERT_EQUAL_UINT8(2, state->awb.global_boot);
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
+    TEST_ASSERT_EQUAL_FLOAT(awb.range.rg_max, metadata.awb.rg_max);
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &restored_pipe));
+    TEST_ESP_OK(esp_ipa_pipeline_init(restored_pipe, &sensor, &restored));
+    memset(&restored, 0, sizeof(restored));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(restored_pipe, state, &sensor, &restored));
+    TEST_ASSERT_EQUAL_HEX32(0, restored.flags & (IPA_METADATA_FLAGS_RG | IPA_METADATA_FLAGS_BG));
+
+    stats.awb_stats[0].counted = 100;
+    stats.awb_stats[0].sum_r = 1000;
+    stats.awb_stats[0].sum_g = 2000;
+    stats.awb_stats[0].sum_b = 500;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(restored_pipe, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_RG, metadata.flags & IPA_METADATA_FLAGS_RG);
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_BG, metadata.flags & IPA_METADATA_FLAGS_BG);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 2.0f, metadata.red_gain);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 4.0f, metadata.blue_gain);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, ref_rg_max, metadata.awb.rg_max);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(restored_pipe, &sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(0, state->awb.global_boot);
+
+    free(state);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(restored_pipe));
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
 
@@ -3958,7 +5352,6 @@ TEST_CASE("Customized IPA Process", "[IPA]")
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
 
-
 TEST_CASE("Auto focus test", "[IPA]")
 {
     esp_ipa_pipeline_handle_t handle = NULL;
@@ -4334,9 +5727,15 @@ TEST_CASE("pipeline state get and set", "[IPA][STATE]")
     TEST_ASSERT_EQUAL_UINT32(123, restored.exposure);
     state->width = width;
 
-    state->version += 1;
+    state->version = 1;
+    restored.flags = 0;
+    restored.lsc.enable = false;
+    restored.lsc.gain_r = NULL;
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_VERSION,
                       esp_ipa_pipeline_set_state(handle, state, &s_esp_ipa_sensor, &restored));
+    TEST_ASSERT_EQUAL_HEX32(0, restored.flags & IPA_METADATA_FLAGS_LSC);
+    TEST_ASSERT_FALSE(restored.lsc.enable);
+    TEST_ASSERT_NULL(restored.lsc.gain_r);
     TEST_ASSERT_EQUAL_UINT32(123, restored.exposure);
 
     state->version = ESP_IPA_STATE_VERSION;

@@ -16,7 +16,7 @@ The example provides the following REST API endpoints:
 | Port | Endpoint | Method | Description |
 |:----:|:---------|:------:|:------------|
 | 80 | `/` | GET | Serves the main HTML page for browser-based video display |
-| 80 | `/api/capture_image?source={n}` | GET | Returns JPEG-formatted images from the specified camera sensor.<br/>**Parameter**: `n` - Camera sensor number (0 = first sensor, 1 = second sensor)<br/>**Example**: `/api/capture_image?source=0` |
+| 80 | `/api/capture_image?source={n}` | GET | Returns a JPEG image from the specified camera. A RAW sensor is converted by the ISP to YUV422 (UYVY, BT.709) before encoding; YUV, RGB, and JPEG sensors keep their current format. The live stream uses the same frame.<br/>**Parameter**: `n` - Camera sensor number (0 = first sensor, 1 = second sensor)<br/>**Example**: `/api/capture_image?source=0` |
 | 80 | `/api/capture_binary?source={n}` | GET | Returns raw binary image data from the specified camera sensor.<br/>**Parameter**: `n` - Camera sensor number (0 = first sensor, 1 = second sensor)<br/>**Example**: `/api/capture_binary?source=0` |
 | 80 | `/api/get_camera_info` | GET | Retrieves information about all camera sensors, including resolution and JPEG compression settings |
 | 80 | `/api/set_camera_config` | POST | Configures camera sensor settings including resolution and JPEG compression |

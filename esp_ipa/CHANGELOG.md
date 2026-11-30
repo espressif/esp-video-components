@@ -1,3 +1,10 @@
+## Unreleased
+
+- AWB model 2: each zone can set `leave_count` and `enter_count`. A switch waits until the new zone's hit count reaches the larger of the current zone `leave_count` and the target `enter_count`. Omitting both, or setting both to `0`, keeps the previous hit-count comparison. JSON `zone_switch_count_ratio` (default `1.5`) holds the current color temperature while another ref box is within that multiple of its count
+- ACC: saturation `luma_table` maps luma to saturation. While `luma_env` is at or below the last row, the nearest row is used. A higher luma uses the color temperature table. The luma table still runs when `ct` is missing
+- IR: `night_bf`, `night_demosaic`, `night_sharpen`, `night_gamma` and `night_contrast` are each optional. A present key stops and replaces only that block. An omitted key keeps updating from ADN or AEN. `night_lsc` publishes its own gain table when the sensor size matches, and turns LSC off at `disable_gain`. Entering night does not write the IR flag again
+- ADN and AEN: Bayer filter, demosaic, sharpen, gamma and contrast each have their own status. `ESP_IPA_ADN_S_STATUS` and `ESP_IPA_AEN_S_STATUS` are stored in the snapshot
+
 ## 2.5.0
 
 - Added AGC, AF, and AWB runtime ioctl commands in this component's headers and prebuilt libraries: `ESP_IPA_AGC_S/G_METER_LUMA_WEIGHT`, `ESP_IPA_AGC_S_RESET_METER_WEIGHT`, `ESP_IPA_AGC_S/G_METER_TARGET_OFFSET`, `ESP_IPA_AF_S/G_WINDOWS`, `ESP_IPA_AF_S/G_WINDOW_WEIGHT`, `ESP_IPA_AF_S_RESET`, `ESP_IPA_AWB_S_CT`, and `ESP_IPA_AWB_S_RESET`. `esp_video` links this tree through `override_path`

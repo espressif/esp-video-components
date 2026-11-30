@@ -222,11 +222,14 @@
             "outlier_rg": 0.0,
             "outlier_bg": 0.0,
             "zone_hysteresis_ratio": 0.0,
+            "zone_switch_count_ratio": 1.5,
             "zones": [
                 {
                     "type": "mct",
                     "rg": { "min": 0.45, "max": 0.70 },
                     "bg": { "min": 0.45, "max": 0.70 },
+                    "leave_count": 4,
+                    "enter_count": 8,
                     "enabled": true
                 }
             ],
