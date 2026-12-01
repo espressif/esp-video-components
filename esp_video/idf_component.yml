@@ -17,7 +17,7 @@ dependencies:
   esp_h264:
     matches:
       - if: $CONFIG{ESP_VIDEO_USE_CUSTOMIZED_ESP_H264_VERSION} == False
-    version: "1.4.*"
+    version: "1.5.*"
     rules:
       - if: "target in [esp32p4]"
   usb_host_uvc:
