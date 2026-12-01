@@ -69,18 +69,17 @@ esp_err_t esp_cam_motor_query_formats(esp_cam_motor_device_t *dev, esp_cam_motor
 /**
  * @brief Set the working format of the camera motor.
  *
- * @note  If format is NULL, the camera motor will load the default format.
- *
- * @note  Query the currently supported formats by calling esp_cam_motor_query_format.
+ * @note  VCM drivers select the format in Kconfig and apply it once in detect().
+ *        This call always returns ESP_ERR_NOT_SUPPORTED. Use
+ *        esp_cam_motor_get_format() or VIDIOC_G_MOTOR_FMT to read the published
+ *        format. Rebuild with another menuconfig choice to change it.
  *
  * @param[in] dev Camera motor device handle that was created by `motor_detect`.
- * @param[in] format The pointer to hold the description of the currently supported format.
+ * @param[in] format Ignored.
  *
  * @return
- *      - ESP_OK: Success
+ *      - ESP_ERR_NOT_SUPPORTED: Runtime format changes are not supported.
  *      - ESP_ERR_INVALID_ARG: Error in the passed arguments.
- *      - ESP_ERR_NOT_SUPPORTED: The motor driver does not support this operation.
- *      - ESP_CAM_MOTOR_ERR_FAILED_SET_FORMAT: An error occurred while writing data over the SCCB bus
  */
 esp_err_t esp_cam_motor_set_format(esp_cam_motor_device_t *dev, const esp_cam_motor_format_t *format);
 

@@ -28,6 +28,14 @@
 #endif
 #endif // CONFIG_SOC_ISP_SUPPORTED
 
+#if CONFIG_CAM_MOTOR_DW9714 && !CONFIG_CAM_MOTOR_DW9714_AUTO_DETECT
+#include "dw9714.h"
+#endif
+#if CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE && CONFIG_CAM_MOTOR_FP5510_AUTO_DETECT
+#include "esp_cam_motor_detect.h"
+#include "fp5510.h"
+#endif
+
 #include "unity.h"
 #include "unity_test_utils.h"
 #include "unity_test_utils_memory.h"
@@ -397,6 +405,34 @@ TEST_CASE("Camera tcj60 led detect test", "[video]")
     TEST_ASSERT_INT32_WITHIN(100, size, esp_get_free_heap_size());
 }
 #endif
+#endif
+
+#if (CONFIG_CAM_MOTOR_DW9714 && !CONFIG_CAM_MOTOR_DW9714_AUTO_DETECT) || \
+    (CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE && CONFIG_CAM_MOTOR_FP5510_AUTO_DETECT)
+#if CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE && CONFIG_CAM_MOTOR_FP5510_AUTO_DETECT
+extern esp_cam_motor_device_t *__esp_cam_motor_detect_fn_fp5510_detect(void *config);
+#endif
+
+TEST_CASE("Camera motor link test", "[video]")
+{
+#if CONFIG_CAM_MOTOR_DW9714 && !CONFIG_CAM_MOTOR_DW9714_AUTO_DETECT
+    /* Keep an actual symbol reference to dw9714_detect so the compiler cannot
+     * fold away the non-null check and drop dw9714.o during linking. */
+    esp_cam_motor_device_t *(* volatile manual_detect)(esp_cam_motor_config_t *) = dw9714_detect;
+    TEST_ASSERT_NOT_NULL(manual_detect);
+#endif
+#if CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE && CONFIG_CAM_MOTOR_FP5510_AUTO_DETECT
+    esp_cam_motor_detect_fn_t *start = NULL;
+    esp_cam_motor_detect_fn_t *end = NULL;
+
+    esp_cam_motor_detect_get_array(&start, &end);
+    TEST_ASSERT_NOT_NULL(start);
+    TEST_ASSERT_NOT_NULL(end);
+    TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)(end - start));
+    TEST_ASSERT_EQUAL_HEX16(FP5510_SCCB_ADDR, start[0].sccb_addr);
+    TEST_ASSERT_EQUAL_PTR(__esp_cam_motor_detect_fn_fp5510_detect, start[0].detect);
+#endif
+}
 #endif
 
 void app_main(void)

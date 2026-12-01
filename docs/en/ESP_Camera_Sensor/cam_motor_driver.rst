@@ -136,11 +136,11 @@ I/O control of the motor can be performed by calling ``esp_cam_motor_ioctl()``.
 Format Management
 ^^^^^^^^^^^^^^^^^
 
-Camera auto-focus motor format information includes operating mode, step information, default position, and more. All information determined by the initialization register list is described by the ``esp_cam_motor_format_t`` structure. By setting and querying this structure, the IPA can more clearly control the focus motor to achieve focus.
+Camera auto-focus motor format information includes operating mode, step information, default position, and more. All information determined by the initialization register list is described by the ``esp_cam_motor_format_t`` structure. Menuconfig selects the only format for the firmware build; ``detect()`` applies it once. IPA reads that format and does not switch it.
 
-- ``esp_cam_motor_query_formats()`` is used to query supported format information.
+- ``esp_cam_motor_query_formats()`` is used to query supported format information (read-only).
 - ``esp_cam_motor_get_format()`` is used to query the format currently in use.
-- ``esp_cam_motor_set_format()`` is used to set the format to use.
+- ``esp_cam_motor_set_format()`` always returns ``ESP_ERR_NOT_SUPPORTED``. Rebuild with another menuconfig choice to change the format.
 
 .. attention::
 

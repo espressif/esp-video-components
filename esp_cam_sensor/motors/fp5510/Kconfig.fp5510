@@ -1,0 +1,60 @@
+menuconfig CAM_MOTOR_FP5510
+    bool "FP5510"
+    default n
+    select CAMERA_MOTOR_DEVICE_USED
+    help
+        Enable support for the FP5510 Voice Coil Motor (VCM) autofocus actuator.
+
+if CAM_MOTOR_FP5510
+    config CAM_MOTOR_FP5510_AUTO_DETECT
+        bool "Auto detect FP5510"
+        default y
+        depends on !CAM_MOTOR_DW9714_AUTO_DETECT
+        help
+            When enabled, the FP5510 motor will be automatically detected and
+            initialized during system startup without requiring manual detection
+            calls in your application.
+
+            The auto-detection process uses I2C communication to identify and
+            configure the motor with the default settings.
+
+            FP5510 and DW9714 both use SCCB address 0x0C, and neither detect
+            routine checks a chip ID. This option is available only when DW9714
+            auto detect is disabled. Both drivers can still be built into the
+            same firmware and selected by calling fp5510_detect() or
+            dw9714_detect() directly.
+
+    choice CAM_MOTOR_FP5510_DEFAULT_FMT
+        prompt "Default format select"
+        default CAM_MOTOR_FP5510_LSC_ML01_ST03
+        help
+            Selects the only motor format for this firmware build. detect()
+            applies it once. Runtime VIDIOC_S_MOTOR_FMT / set_format are not
+            supported; rebuild with another choice to change the format.
+
+        config CAM_MOTOR_FP5510_LSC_ML01_ST03
+            bool "LSC(Linear Slope Control) mode with ML01 ST03"
+            help
+                Linear Slope Control mode.
+
+                Configuration: ML[1:0]=01, MS[1:0]=11 (4 codes/step), ST[4:0]=0x03
+                Step period: 152 us
+
+        config CAM_MOTOR_FP5510_TSC_MC02_ST17
+            bool "TSC(Two Step Control) mode with MC02 ST17"
+            help
+                Two Step Control mode. Exposed to the motor framework as
+                ESP_CAM_MOTOR_DLC_MODE.
+
+                Configuration: ESC=0, TSC=1, MC[1:0]=0x02, ST[4:0]=0x17
+                Step period: 4.06 ms
+    endchoice # CAM_MOTOR_FP5510_DEFAULT_FMT
+
+    config FP5510_FORMAT_INDEX_DEFAULT
+        int
+        default 0 if CAM_MOTOR_FP5510_LSC_ML01_ST03
+        default 1 if CAM_MOTOR_FP5510_TSC_MC02_ST17
+        help
+            Internal format index for the selected default motor configuration.
+            Used by detect() to apply the menuconfig choice once.
+endif

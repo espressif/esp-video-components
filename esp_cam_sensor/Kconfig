@@ -101,6 +101,7 @@ menu "Espressif Camera Sensors Configurations"
 
     menu "Camera Motor Control Configuration"
         rsource "motors/dw9714/Kconfig.dw9714"
+        rsource "motors/fp5510/Kconfig.fp5510"
 
         config CAMERA_MOTOR_DEVICE_USED
             bool

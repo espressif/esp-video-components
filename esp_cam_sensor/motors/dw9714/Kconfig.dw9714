@@ -17,12 +17,19 @@ if CAM_MOTOR_DW9714
             The auto-detection process uses I2C communication to identify and
             configure the motor with the default settings.
 
+            DW9714 and FP5510 both use SCCB address 0x0C, and neither detect
+            routine checks a chip ID. Enable auto detect for only one of them.
+            Disable this option before enabling FP5510 auto detect. Both drivers
+            can still be built into the same firmware and selected by calling
+            dw9714_detect() or fp5510_detect() directly.
+
     choice CAM_MOTOR_DW9714_DEFAULT_FMT
         prompt "Default format select"
         default CAM_MOTOR_DW9714_DLC_MCLK02_SRC17
         help
-            A "format" structure stores the motor device initialization parameters.
-            This setting selects which default format to load when the motor is detected.
+            Selects the only motor format for this firmware build. detect()
+            applies it once. Runtime VIDIOC_S_MOTOR_FMT / set_format are not
+            supported; rebuild with another choice to change the format.
 
         config CAM_MOTOR_DW9714_LSC_MCLK01_SRC03
             bool "LSC(Linear Step Control) mode with mclk01 src03"
@@ -44,10 +51,5 @@ if CAM_MOTOR_DW9714
         default 1 if CAM_MOTOR_DW9714_DLC_MCLK02_SRC17
         help
             Internal format index for the selected default motor configuration.
-
-            This value corresponds to the control mode index used internally
-            by the driver to configure the motor with the selected default mode.
-
-            For additional format options and runtime configuration changes,
-            use the query_support_formats() API function.
+            Used by detect() to apply the menuconfig choice once.
 endif

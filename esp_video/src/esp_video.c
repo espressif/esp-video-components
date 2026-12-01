@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: ESPRESSIF MIT
  */
@@ -1967,11 +1967,16 @@ esp_err_t esp_video_get_selection(struct esp_video *video, struct v4l2_selection
 /**
  * @brief Set format to motor
  *
+ * Forwards to the device ops → esp_cam_motor_set_format(). VCM format is
+ * selected in Kconfig and applied once in detect(); the motor layer rejects
+ * runtime changes with ESP_ERR_NOT_SUPPORTED. Use VIDIOC_G_MOTOR_FMT to read
+ * the published format.
+ *
  * @param video  Video object
  * @param format Motor format pointer
  *
  * @return
- *      - ESP_OK on success
+ *      - ESP_ERR_NOT_SUPPORTED if the motor rejects set or ops is NULL
  *      - Others if failed
  */
 esp_err_t esp_video_set_motor_format(struct esp_video *video, const esp_cam_motor_format_t *format)
@@ -1983,7 +1988,7 @@ esp_err_t esp_video_set_motor_format(struct esp_video *video, const esp_cam_moto
     if (video->ops->set_motor_format) {
         ret = video->ops->set_motor_format(video, format);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "video->ops->set_motor_format=%x", ret);
+            ESP_LOGD(TAG, "video->ops->set_motor_format=%x", ret);
             return ret;
         }
     } else {

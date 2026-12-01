@@ -1224,9 +1224,10 @@ static void isp_stats_to_queue(esp_video_isp_t *isp, esp_video_isp_stats_t *stat
  * The first statistics buffer of this stream carries
  * ESP_VIDEO_ISP_STATS_FLAG_STARTED. Read the current sensor format and the
  * exposure and gain already programmed by the application, and publish them
- * together. Leave the IPA pipeline running. Re-initializing it would apply the
- * init metadata again and make the image jump, or stay at a wrong color and
- * brightness.
+ * together. Also re-read VIDIOC_G_MOTOR_FMT so AF uses the Kconfig motor
+ * timing published at detect. Leave the IPA pipeline running. Re-initializing
+ * it would apply the init metadata again and make the image jump, or stay at
+ * a wrong color and brightness.
  */
 static void isp_on_processor_started(esp_video_isp_t *isp)
 {
@@ -1571,11 +1572,13 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         ESP_LOGD(TAG, "V4L2_CID_FOCUS_ABSOLUTE is not supported");
     }
 
+    /* Read the Kconfig motor format published at detect. Runtime set is not
+     * supported; IPA uses this timing for AF. */
     ret = ioctl(fd, VIDIOC_G_MOTOR_FMT, &motor_format);
     if (ret == 0) {
         isp->focus_info.period_in_us = motor_format.step_period.period_in_us;
         isp->focus_info.codes_per_step = motor_format.step_period.codes_per_step;
-        isp->focus_info.mode = motor_format.mode;
+        isp->focus_info.mode = (uint8_t)motor_format.mode;
     } else if (isp->sensor_attr.focus) {
         ESP_LOGW(TAG, "VIDIOC_G_MOTOR_FMT is not supported");
     } else {
@@ -1592,7 +1595,7 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         isp->focus_info.cur_pos = 0;
         isp->focus_info.codes_per_step = 1;
         isp->focus_info.period_in_us = 1000;
-        isp->focus_info.mode = 0;
+        isp->focus_info.mode = ESP_CAM_MOTOR_LSC_MODE;
     }
 #endif
 #elif CONFIG_ESP_IPA_AF_ALGORITHM
@@ -1604,7 +1607,7 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
     isp->focus_info.cur_pos = 0;
     isp->focus_info.codes_per_step = 1;
     isp->focus_info.period_in_us = 1000;
-    isp->focus_info.mode = 0;
+    isp->focus_info.mode = ESP_CAM_MOTOR_LSC_MODE;
 #endif
 
     memset(&format, 0, sizeof(struct v4l2_format));

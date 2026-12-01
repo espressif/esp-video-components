@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -43,9 +43,9 @@ esp_err_t esp_cam_motor_query_formats(esp_cam_motor_device_t *dev, esp_cam_motor
 esp_err_t esp_cam_motor_set_format(esp_cam_motor_device_t *dev, const esp_cam_motor_format_t *format)
 {
     ESP_RETURN_ON_FALSE(dev, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
-    ESP_RETURN_ON_FALSE(dev->ops && dev->ops->set_format, ESP_ERR_NOT_SUPPORTED, TAG, "unsupported operation");
-
-    return dev->ops->set_format(dev, format);
+    (void)format;
+    /* VCM format is selected in Kconfig and applied once in detect(). */
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 esp_err_t esp_cam_motor_get_format(esp_cam_motor_device_t *dev, esp_cam_motor_format_t *format)

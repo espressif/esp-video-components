@@ -44,3 +44,9 @@ Version 0.4.3 (2026-12-11)
 
 - Added the :doc:`ESP Video FAQ <FAQ/index>` section, summarizing common problems and answers during ESP Video development.
 - Fixed some API parameter descriptions in the esp_sccb_intf component.
+
+Version 0.4.4 (2026-12-11)
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Fixed the error in setting the motor format mode in the ISP pipeline of ESP Video.
+- Documented that VCM motor format is selected in Kconfig and applied once in ``detect()``; ``VIDIOC_S_MOTOR_FMT`` is not supported.
