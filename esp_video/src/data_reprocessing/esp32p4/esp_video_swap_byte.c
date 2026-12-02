@@ -28,7 +28,7 @@ esp_video_swap_byte_t *esp_video_swap_byte_create(void)
 {
     esp_video_swap_byte_t *swap_byte;
 
-    swap_byte = heap_caps_calloc(1, sizeof(esp_video_swap_byte_t), MALLOC_CAP_8BIT | MALLOC_CAP_8BIT);
+    swap_byte = heap_caps_calloc(1, sizeof(esp_video_swap_byte_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
     if (!swap_byte) {
         ESP_LOGE(TAG, "Failed to allocate memory for swap byte");
         return NULL;

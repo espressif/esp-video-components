@@ -34,7 +34,12 @@ struct esp_video_buffer *esp_video_buffer_create(const struct esp_video_buffer_i
     uint32_t align_size = ESP_VIDEO_ALIGN(info->size, info->align_size);
 
     size = sizeof(struct esp_video_buffer) + sizeof(struct esp_video_buffer_element) * info->count;
-    buffer = heap_caps_calloc(1, size, info->caps);
+    /*
+     * Only the frame data uses info->caps. The camera ISRs walk this bookkeeping, and with
+     * CONFIG_CAM_CTLR_*_ISR_CACHE_SAFE they also run while the flash is written, when PSRAM
+     * can't be read, so it must be in internal RAM.
+     */
+    buffer = heap_caps_calloc(1, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!buffer) {
         ESP_LOGE(TAG, "Failed to malloc for video buffer");
         return NULL;

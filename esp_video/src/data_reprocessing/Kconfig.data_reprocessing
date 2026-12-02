@@ -290,6 +290,11 @@ if ESP_VIDEO_ENABLE_SWAP_BYTE
                 - Faster than CPU-based methods without latency
                 - Requires available peripheral
                 - Experimental feature
+                - With CONFIG_CAM_CTLR_DVP_CAM_ISR_CACHE_SAFE, the frame ISR calls
+                  esp_video_swap_byte_start() while flash may be unreadable.
+                  bitscrambler_reset() and bitscrambler_start() stay in flash unless
+                  CONFIG_BITSCRAMBLER_CTRL_FUNC_IN_IRAM and CONFIG_BITSCRAMBLER_OBJ_CACHE_SAFE
+                  is enabled.
 
                 Best for: Applications where CPU resources are constrained.
     endchoice # ESP_VIDEO_ENABLE_SWAP_BYTE_IMPL
