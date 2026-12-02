@@ -1,0 +1,13 @@
+---
+description: Reference index of rules and cross-tool skills conventions in esp-video-components.
+globs: ".cursor/rules/*.mdc, AGENTS.md, .agents/skills/**/SKILL.md"
+alwaysApply: false
+---
+
+# Rules & Skills Organization Convention
+
+- **Global Always-On (`AGENTS.md` / `0x-*.mdc`)**: Root `AGENTS.md` carries cross-tool core rules (always loaded). Avoid duplicating `AGENTS.md` content inside `0x-*.mdc`.
+- **Nested Component `AGENTS.md`**: Optional per-component file (e.g. `esp_ipa/AGENTS.md`) applies when the agent works under that directory. Keep maintainer-only notes here; do not rely on `component/.cursor/rules/` — Cursor discovers project rules only from the workspace-root `.cursor/rules/`.
+- **Auto-Attached (`1x-*.mdc`)**: File-pattern (`globs`) rules auto-attach when a matching file is **in context** — e.g. @-mentioned, added to chat context, or read/referenced by the Agent in a read-only analysis (not only when the file is edited). See Cursor Project Rules: `alwaysApply: false` + `globs` → attached when a matching file is in context. Use root `1x` rules with globs when guidance must also cover paths outside the component (e.g. `14-esp-ipa.mdc` for **released-mode** IPA — lib called by `esp_video` — and `esp_cam_sensor/**/cfg/*.json`). Keep released vs development separate: `14-esp-ipa.mdc` must not glob `esp_ipa/src/**`. Development notes are `AGENTS.md` at the IPA component root: `esp_ipa/` in this embedded checkout, the workspace root in a standalone `esp_ipa` checkout (no extra `esp_ipa/` prefix).
+- **Agent-Requested (`2x-*.mdc` + `.agents/skills/*/SKILL.md`)**: On-demand workflows triggered by `description` or `@` reference; mirrored in `.agents/skills/` for non-Cursor CLI agents. Component-local skills live under `<component-root>/.agents/skills/*/SKILL.md`. For IPA, that root is `esp_ipa/` here and the workspace root in a standalone checkout; open `.agents/skills/ipa-json-profile/` only when the file is present. `.cursor/rules/14-esp-ipa.mdc` applies when the component `CMakeLists.txt` links the prebuilt library (`add_prebuilt_library`). Do not skip it because `tools/config/esp_ipa_config.py` exists; the release tree uses that generator too. When CMake compiles IPA algorithm sources and the JSON skill is absent, fields come from that checkout's `README.md` and `tools/config/esp_ipa_config.py`, not from `14-esp-ipa.mdc`.
+- **Meta / Other (`9x-*.mdc`)**: Repository meta-rules and documentation conventions.

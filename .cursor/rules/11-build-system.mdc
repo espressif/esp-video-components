@@ -1,0 +1,17 @@
+---
+description: Rules for CMakeLists.txt, Kconfig, and idf_component.yml files.
+globs: "**/CMakeLists.txt, **/Kconfig*, **/idf_component.yml"
+alwaysApply: false
+---
+
+# Build System & Component Registry Rules
+
+- **CMakeLists.txt**:
+  - Use `idf_component_register(SRCS ... INCLUDE_DIRS ... PRIV_INCLUDE_DIRS ... REQUIRES ... PRIV_REQUIRES ...)`.
+  - Conditionally compile sensor drivers or SoC-specific files using `if(CONFIG_CAMERA_...)` or `if(IDF_TARGET STREQUAL "esp32p4")`.
+- **Kconfig**:
+  - Prefix all new symbols with `CAMERA_` or `ESP_VIDEO_`.
+  - Provide clear `help` descriptions and sensible `default` values.
+  - Gate target-specific features using `depends on SOC_MIPI_CSI_SUPPORTED` or `SOC_ISP_SUPPORTED`.
+- **idf_component.yml**:
+  - Follow Semantic Versioning (`SemVer`). Explicitly specify `idf` minimum version constraints and target support (`targets: [esp32p4, esp32s3]`).

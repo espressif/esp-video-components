@@ -1,0 +1,39 @@
+---
+description: Released-mode esp_ipa rules — shipped library called by esp_video (public headers, README, sensor IPA JSON). Not for algorithm source maintenance.
+globs: "**/esp_ipa/include/**/*.h, **/esp_ipa/README.md, **/esp_ipa/**/*.json, **/esp_cam_sensor/sensors/**/cfg/*.json"
+alwaysApply: false
+---
+
+# ESP-IPA Released Mode (`esp_ipa`)
+
+## Modes
+
+`esp_ipa` has two modes. Distinguish them from the component `CMakeLists.txt`, not from `tools/config/esp_ipa_config.py`. Both modes ship that generator and invoke it.
+
+This file's JSON rules apply only when `CMakeLists.txt` links the prebuilt library (`add_prebuilt_library` of `libesp_ipa*.a`). When that file compiles IPA algorithm sources (for example `src/esp_ipa_awb.c`) and does not call `add_prebuilt_library`, ignore these JSON fields. Read that checkout's `README.md` and `tools/config/esp_ipa_config.py` instead.
+
+| Mode | Layout | Agent guidance |
+|:---|:---|:---|
+| **Released** | Prebuilt **library** + public headers + `README.md` (+ sensor JSON). `esp_video` calls the lib. | This file |
+| **Development** | IPA **source** either (1) placed under `esp-video-components` replacing the released lib, or (2) opened alone as an `esp_ipa` source workspace | `AGENTS.md` and `.agents/skills/` at the component root: `esp_ipa/` in this repo, the workspace root when the workspace is the standalone `esp_ipa` repo |
+
+In released mode do **not** depend on `esp_ipa/src/`, `private_include/`, or other algorithm sources. Explain and configure IPA only from public headers (`esp_ipa.h`, `esp_ipa_types.h`, `esp_ipa_state.h`, `esp_ipa_cmd.h`) and `esp_ipa/README.md`. Do not quote, paraphrase, or publish algorithm implementation.
+
+## 1. Pipeline API
+
+- Use `esp_ipa_pipeline_create`, `esp_ipa_pipeline_init`, `esp_ipa_pipeline_process`, `esp_ipa_pipeline_destroy`, `esp_ipa_pipeline_set_config`, `esp_ipa_pipeline_ioctl`, `esp_ipa_pipeline_get_state`, and `esp_ipa_pipeline_set_state`.
+- **esp_video ↔ esp_ipa**: each cycle `esp_video` passes ISP statistics into `esp_ipa_pipeline_process` (`stats` on `esp_ipa_ops_t.process`). IPA fills `metadata`. `esp_video` applies that metadata to the ISP and the sensor. IPA does not program those registers itself.
+- Call `esp_ipa_pipeline_process` with fresh ISP statistics on every cycle. Metadata may adjust statistics parameters; the statistics feed continues.
+- `esp_ipa_pipeline_set_config` keeps the same handle. `version`, `nums`, and `names[]` must match the pipeline from create. Do not call it concurrently with init, process, ioctl, or destroy, or between `esp_ipa_pipeline_get_state` and `esp_ipa_pipeline_set_state`.
+- Share values with `esp_ipa_set_int32` / `esp_ipa_set_float` / `esp_ipa_set_ptr` and the matching `esp_ipa_has_*_var` / `esp_ipa_get_*` functions. Those modules belong to one pipeline. See README section 2.
+
+## 2. JSON Profiles
+
+- Field definitions are README section 3. Do not invent keys, and do not paste those tables into code or comments.
+- Built-in top-level objects under the sensor name are `ian`, `awb`, `acc`, `adn`, `dpc`, `aen`, `agc`, `atc`, `af`, `ir`, `wl`, and `ext`. This list is not exhaustive. Keys whose names contain `customized_ipa_` are custom modules handled by the config generator; keep them (see `customized_ipa_0` in `esp_ipa/test_apps/dummy/test_apps_dummy.json`). Exposure and gain are `agc`. A sensor-owned AE target is `atc`. `ccm` and `lsc` belong under `acc`. `bf` and `demosaic` belong under `adn`. `gamma`, `sharpen`, and `contrast` belong under `aen`.
+- `version`, `writable`, and `description` follow README section 3.1. `writable: true` makes the generated config writable; omitted or `false` keeps it `const`.
+- Product profiles live in `esp_cam_sensor/sensors/<sensor>/cfg/*.json`. Select the file in the sensor Kconfig and append it from `esp_cam_sensor/project_include.cmake` with `idf_build_set_property(ESP_IPA_JSON_CONFIG_FILE_PATH "..." APPEND)`. The library loads only paths in that property. A JSON file under `esp_ipa/` is not a product profile.
+- Each CCM `matrix` has 9 coefficients. Keep calibrated values as authored, including rows that do not sum to 1.
+- Gamma curves stay monotonically non-decreasing. Black level matches the sensor pedestal for that bit depth.
+- No trailing commas or comments.
+- In the sensor object, `wl` comes after `ian`. Do not enable `wl` and `ir` together.

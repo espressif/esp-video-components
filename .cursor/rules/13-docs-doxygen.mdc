@@ -1,0 +1,27 @@
+---
+description: Rules for Markdown documentation, README files, and public header Doxygen comments in esp-video-components.
+globs: "**/*.md, **/include/**/*.h"
+alwaysApply: false
+---
+
+# Documentation & Public API Comment Rules
+
+## 1. Public Header Doxygen Comments (`include/*.h`)
+- **Mandatory Coverage**: Every public function, struct, enum, typedef, and macro in `include/` directories MUST have complete Doxygen comments (`/** ... */`).
+- **Required Tags**:
+  - Use `@brief` for a concise one-line summary.
+  - Use `@param[in]`, `@param[out]`, or `@param[in,out]` for every function parameter.
+  - Document `@return` according to the real prototype — do **not** invent `ESP_OK` / `esp_err_t` codes for non-`esp_err_t` APIs:
+    - `esp_err_t`: list `ESP_OK` and the actual failure codes the function can return (e.g., `ESP_ERR_INVALID_ARG`, `ESP_ERR_NO_MEM`).
+    - Pointer returns (e.g., `esp_ipa_pipeline_get_config()`): describe the object on success and `NULL` (or equivalent) on failure / not-found.
+    - Numeric / bool / enum returns: describe the meaningful values and any error sentinels.
+    - `void` (e.g., `esp_cam_sensor_detect_get_array()`): omit a fake success code; document results via `@param[out]` / `@param[in,out]` instead.
+  - Use `@note` or `@warning` for thread-safety, ISR constraints, or cache-alignment requirements.
+
+## 2. Markdown & README Standards (`*.md`)
+- **Structure**: Component READMEs should follow ESP-IDF component conventions: Overview, Supported Targets/Sensors table, Hardware Connections (pinout/interface), Quick Start / Usage Example, and Configuration (Kconfig) options.
+- **Formatting**:
+  - Always specify language identifiers for fenced code blocks (`c`, `bash`, `cmake`, `text`).
+  - Use Markdown tables to list supported sensors, resolutions, pixel formats (e.g., `RAW8`, `RGB565`, `YUV422`), and max FPS.
+  - Keep technical terminology consistent with ESP-IDF official docs (e.g., `MIPI-CSI`, `DVP`, `SCCB`, `ISP`, `V4L2`).
+- **Bilingual Consistency**: If both `README.md` (English) and `README_CN.md` (Chinese) exist in a directory, ensure structural parity and remind the user to sync both files when making updates.
