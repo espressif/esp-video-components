@@ -830,6 +830,67 @@ TEST_CASE("ACC CCM gain LUT blend test", "[IPA][ACC]")
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
 
+TEST_CASE("ACC CCM model 1 restores matrix after low luma", "[IPA][ACC]")
+{
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    const esp_ipa_config_t *ipa_config = esp_ipa_pipeline_get_config(IPA_TARGET_NAME_2);
+    const float interpolated = 1.45f;
+    const float shifted = 1.46f;
+    const float low = 1.0f;
+
+    TEST_ASSERT_EQUAL(ESP_IPA_ACC_CCM_MODEL_1, ipa_config->acc->ccm->model);
+    TEST_ASSERT_EQUAL_UINT32(500, ipa_config->acc->ccm->min_ct_step);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 15.5f, ipa_config->acc->ccm->luma_low_threshold);
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(ipa_config, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &s_esp_ipa_sensor, &metadata));
+
+    /* 4500 K is halfway from 4000 K (1.4) to 5000 K (1.5). The step is 500 K. */
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 20.0f);
+    esp_ipa_set_int32(handle->ipa_array[0], "ct", 4500);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CCM, metadata.flags & IPA_METADATA_FLAGS_CCM);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, interpolated, metadata.ccm.matrix[0][0]);
+
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 10.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CCM, metadata.flags & IPA_METADATA_FLAGS_CCM);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, low, metadata.ccm.matrix[0][0]);
+
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 20.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CCM, metadata.flags & IPA_METADATA_FLAGS_CCM);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, interpolated, metadata.ccm.matrix[0][0]);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_CCM);
+
+    /* A smaller CT move while the low-luma matrix is applied still wins on exit. */
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 10.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, low, metadata.ccm.matrix[0][0]);
+
+    esp_ipa_set_int32(handle->ipa_array[0], "ct", 4600);
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 20.0f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_CCM, metadata.flags & IPA_METADATA_FLAGS_CCM);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, shifted, metadata.ccm.matrix[0][0]);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_CCM);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
 TEST_CASE("ACC LSC gain and CT lookup test", "[IPA][ACC]")
 {
     esp_ipa_pipeline_handle_t handle = NULL;
@@ -1787,6 +1848,65 @@ TEST_CASE("Auto enhancement test", "[IPA]")
             TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_GAMMA);
         }
     }
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+TEST_CASE("AEN gamma model 1 mismatched X uses the left curve", "[IPA][AEN]")
+{
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_config_t cfg;
+    esp_ipa_aen_config_t aen;
+    esp_ipa_aen_gamma_config_t gamma;
+    esp_ipa_aen_gamma_unit_t table[3];
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+
+    TEST_ASSERT_EQUAL(ESP_IPA_AEN_GAMMA_MODEL_1, base->aen->gamma->model);
+    TEST_ASSERT_EQUAL_UINT32(3, base->aen->gamma->gamma_table_size);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    aen = *base->aen;
+    gamma = *base->aen->gamma;
+    memcpy(table, base->aen->gamma->gamma_table, sizeof(table));
+    /* 30.1 red X[1] leaves the 16, 32, ... grid. 10.1 and 20.1 still match. */
+    table[2].gamma.red.x[1] = 48;
+    gamma.gamma_table = table;
+    aen.gamma = &gamma;
+    cfg.aen = &aen;
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &s_esp_ipa_sensor, &metadata));
+
+    /* Halfway from 10.1 to 20.1 still interpolates: y[0] is 0 and 16. */
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 15.1f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GAMMA, metadata.flags & IPA_METADATA_FLAGS_GAMMA);
+    TEST_ASSERT_EQUAL_UINT8(8, metadata.gamma.red.y[0]);
+
+    /* 25.1 is between 20.1 and 30.1. Those X nodes differ, so this is curve 20.1. */
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 25.1f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_GAMMA, metadata.flags & IPA_METADATA_FLAGS_GAMMA);
+    TEST_ASSERT_EQUAL_UINT8(table[1].gamma.red.y[0], metadata.gamma.red.y[0]);
+    TEST_ASSERT_EQUAL_UINT8(table[1].gamma.red.y[1], metadata.gamma.red.y[1]);
+    TEST_ASSERT_EQUAL_UINT8(table[1].gamma.red.x[1], metadata.gamma.red.x[1]);
+    TEST_ASSERT_EQUAL_UINT8(16, metadata.gamma.red.y[0]);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+
+    /* The first pair now differs. 15.1 stays on the 10.1 curve instead of y[0] = 8. */
+    table[1].gamma.red.x[0] = 1;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &s_esp_ipa_sensor, &metadata));
+
+    esp_ipa_set_float(handle->ipa_array[0], "dummy_gamma_luma", 15.1f);
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &s_esp_ipa_sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_GAMMA);
 
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
