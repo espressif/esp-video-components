@@ -331,7 +331,7 @@ Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS
 | Parameter | Type | Range | Description |
 |:-:|:-:|:-:|:-|
 | model | Integer | {0,1} | CCM data process model |
-| min_ct_step | Integer | >0 | Color temperature minimum step value for generating new CCM value  |
+| min_ct_step | Integer | >0 | Color temperature minimum step for a new CCM. The first frame after leaving `low_luma` ignores this step and rebuilds the matrix for the current color temperature |
 
 ---
 
@@ -706,7 +706,7 @@ Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS
 
 | Parameter | Type | Range | Description | 
 |:-:|:-:|:-:|:-|
-| model | Integer | {0,1} | GAMMA data process model |
+| model | Integer | {0,1} | GAMMA data process model. Model 0 selects one whole curve. Model 1 interpolates Y when adjacent curves share the same X nodes. Different X nodes log a warning and that pair uses the left curve, like model 0 |
 | gamma | Object | / | GAMMA configuration parameters object |
 | use_gamma_param | bool | true/false | true: use the given gamma parameter to generate gamma Y table; false: use the given gamma Y table |
 | luma_env | String | / | Lumina variable name |

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- AEN gamma model 1: adjacent curves with different X nodes log a warning and use the left curve, the same selection as model 0. Curves that share an X grid still interpolate
+- ACC CCM model 1: the first frame after leaving low luma rebuilds the interpolated matrix. A color temperature still within `min_ct_step` of the value stored before the low-luma matrix no longer keeps that matrix. Later frames use `min_ct_step` again
 - AWB model 2: each zone can set `leave_count` and `enter_count`. A switch waits until the new zone's hit count reaches the larger of the current zone `leave_count` and the target `enter_count`. Omitting both, or setting both to `0`, keeps the previous hit-count comparison. JSON `zone_switch_count_ratio` (default `1.5`) holds the current color temperature while another ref box is within that multiple of its count
 - ACC: saturation `luma_table` maps luma to saturation. While `luma_env` is at or below the last row, the nearest row is used. A higher luma uses the color temperature table. The luma table still runs when `ct` is missing
 - IR: `night_bf`, `night_demosaic`, `night_sharpen`, `night_gamma` and `night_contrast` are each optional. A present key stops and replaces only that block. An omitted key keeps updating from ADN or AEN. `night_lsc` publishes its own gain table when the sensor size matches, and turns LSC off at `disable_gain`. Entering night does not write the IR flag again
