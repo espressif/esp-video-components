@@ -27,6 +27,15 @@ if CAMERA_MAT130A
                 Requires 8-bit DVP interface with 24MHz input clock.
                 Profile supplied for the MAT130A module: about 78 MHz PCLK,
                 mirror/flip disabled.
+
+        config CAMERA_MAT130A_DVP_YUV422_1280X960_30FPS
+            bool "DVP 8-bit, 24M input, 1280x960 30fps, YUV422 (UYVY)"
+            default n
+            help
+                YUV422(UYVY) color format at 1280x960 resolution with 30fps framerate.
+                Requires 8-bit DVP interface with 24MHz input clock.
+                Profile supplied for the MAT130A module: about 78 MHz PCLK,
+                mirror/flip disabled.
     endmenu
 
     choice CAMERA_MAT130A_DVP_DEFAULT_FMT
@@ -41,11 +50,16 @@ if CAMERA_MAT130A
         config CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X720_25FPS
             bool "DVP 8-bit, 24M input, 1280x720 25fps, YUV422 (UYVY)"
             depends on CAMERA_MAT130A_DVP_YUV422_1280X720_25FPS
+
+        config CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X960_30FPS
+            bool "DVP 8-bit, 24M input, 1280x960 30fps, YUV422 (UYVY)"
+            depends on CAMERA_MAT130A_DVP_YUV422_1280X960_30FPS
     endchoice # CAMERA_MAT130A_DVP_DEFAULT_FMT
 
     config CAMERA_MAT130A_DVP_IF_FORMAT_INDEX_DEFAULT
         int
         default 0 if CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X720_25FPS
+        default 1 if CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X960_30FPS
         help
             Sets the default configuration for the DVP interface.
             Use query_support_formats() API to get more format options.
