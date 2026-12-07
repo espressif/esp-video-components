@@ -4,8 +4,11 @@ menuconfig CAMERA_MAT130A
     depends on SOC_LCDCAM_CAM_SUPPORTED
     help
         Enable support for the MAT130A CMOS image sensor.
-        The module Flash must contain the vendor DVP firmware matching the
-        24 MHz MCLK, 78 MHz PCLK, 1280x720@25fps, YUV422 UYVY profile.
+        Output timing comes from vendor DVP firmware already stored in the
+        module Flash. Select exactly one profile that matches that firmware:
+        24 MHz MCLK, about 78 MHz PCLK, YUV422 UYVY —
+        1280x720@25fps (default) or 1280x960@30fps. set_format() updates
+        driver metadata only; it does not reprogram the sensor registers.
 
 if CAMERA_MAT130A
     menu "Auto detect MAT130A"
@@ -18,35 +21,27 @@ if CAMERA_MAT130A
                 manual detection call(mat130a_detect) in your application.
     endmenu
 
-    menu "Choose supported formats for DVP interface"
+    choice CAMERA_MAT130A_DVP_FMT
+        prompt "Select MAT130A module Flash DVP firmware profile"
+        default CAMERA_MAT130A_DVP_YUV422_1280X720_25FPS
+        help
+            The two MAT130A DVP profiles are mutually exclusive Flash firmware
+            builds. Enumerate and set_format() only expose the selected profile
+            so esp_video buffer and capture sizing stay matched to the module
+            output. Changing format later only updates driver metadata.
+
         config CAMERA_MAT130A_DVP_YUV422_1280X720_25FPS
             bool "DVP 8-bit, 24M input, 1280x720 25fps, YUV422 (UYVY)"
-            default y
             help
-                YUV422(UYVY) color format at 1280x720 resolution (HD) with 25fps framerate.
-                Requires 8-bit DVP interface with 24MHz input clock.
-                Profile supplied for the MAT130A module: about 78 MHz PCLK,
-                mirror/flip disabled.
-    endmenu
+                YUV422(UYVY) at 1280x720@25fps on 8-bit DVP with 24 MHz input.
+                Compatibility default. Use when the module Flash firmware is the
+                1280x720@25fps profile (about 78 MHz PCLK, mirror/flip disabled).
 
-    choice CAMERA_MAT130A_DVP_DEFAULT_FMT
-        prompt "Select default output format for DVP interface"
-        default CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X720_25FPS
-        help
-            This option allows you to select the default video format for the MAT130A sensor
-            when it is initialized on the DVP interface. The selected format will be used
-            when the sensor is detected and initialized, and can be changed later when the
-            sensor is in stream off state.
-
-        config CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X720_25FPS
-            bool "DVP 8-bit, 24M input, 1280x720 25fps, YUV422 (UYVY)"
-            depends on CAMERA_MAT130A_DVP_YUV422_1280X720_25FPS
-    endchoice # CAMERA_MAT130A_DVP_DEFAULT_FMT
-
-    config CAMERA_MAT130A_DVP_IF_FORMAT_INDEX_DEFAULT
-        int
-        default 0 if CAMERA_MAT130A_DVP_DEFAULT_FMT_YUV422_1280X720_25FPS
-        help
-            Sets the default configuration for the DVP interface.
-            Use query_support_formats() API to get more format options.
+        config CAMERA_MAT130A_DVP_YUV422_1280X960_30FPS
+            bool "DVP 8-bit, 24M input, 1280x960 30fps, YUV422 (UYVY)"
+            help
+                YUV422(UYVY) at 1280x960@30fps on 8-bit DVP with 24 MHz input.
+                Use when the module Flash firmware is the 1280x960@30fps profile
+                (about 78 MHz PCLK, mirror/flip disabled).
+    endchoice # CAMERA_MAT130A_DVP_FMT
 endif
