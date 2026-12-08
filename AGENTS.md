@@ -48,6 +48,7 @@ When performing specialized tasks, read and follow the corresponding skill guide
 - **Debugging DMA, Cache, or Bandwidth Issues**: `.agents/skills/debug-dma-cache/SKILL.md`
 - **Writing Example READMEs or Release Notes**: `.agents/skills/release-notes/SKILL.md`
 - **Code Review / PR Diff Checklist**: `.agents/skills/code-review/SKILL.md`
+- **Tuning Image Quality (symptom → IPA JSON parameter)**: `.agents/skills/tuning-image-quality/SKILL.md` — use when a user describes a picture symptom in plain words (e.g. 想把图像调亮一些, too dark, colour cast, noise) and needs the corresponding `esp_cam_sensor/sensors/<sensor>/cfg/*.json` parameter; field definitions stay in `esp_ipa/README.md` section 3.
 
 IPA entries below depend on the checkout. Find the IPA **component root** before opening a path. Every development path is relative to that root; do not prefix a standalone checkout with `esp_ipa/`.
 
