@@ -24,6 +24,7 @@ INPUT = \
     $(PROJECT_PATH)/esp_cam_sensor/include/esp_cam_sensor.h \
     $(PROJECT_PATH)/esp_cam_sensor/include/esp_cam_motor.h \
     $(PROJECT_PATH)/esp_cam_sensor/include/esp_cam_sensor_xclk.h \
+    $(PROJECT_PATH)/esp_sccb_intf/include/esp_sccb_intf.h \
     $(PROJECT_PATH)/esp_video/include/esp_video_init.h
 
 ## Get warnings for functions that have no documentation for their parameters or return value
