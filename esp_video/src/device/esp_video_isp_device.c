@@ -29,6 +29,12 @@
  */
 #include "soc/isp_struct.h"
 
+/**
+ * esp_isp_dpc_disable() leaves dyn_en set. Clear it through the HAL before
+ * enabling static-only DPC on the same processor.
+ */
+#include "esp_private/isp_private.h"
+
 #define ISP_NAME                   "ISP"
 
 #define ISP_DMA_ALIGN_BYTES         4
@@ -152,7 +158,11 @@ struct isp_video {
 #if ESP_VIDEO_ISP_DEVICE_DPC
     /* DPC dynamic Configuration */
 
-    esp_video_isp_dpc_dynamic_t dpc_config;
+    esp_video_isp_dpc_dynamic_t dpc_dyn_config;
+
+    /* DPC static Configuration */
+
+    esp_video_isp_dpc_static_t dpc_static_config;
 #endif
 
     esp_video_isp_af_t af_config;
@@ -423,6 +433,17 @@ static const struct v4l2_query_ext_ctrl s_isp_qctrl[] = {
         .nr_of_dims = 1,
         .default_value = 0,
         .name = "DPC Dynamic",
+    },
+    {
+        .id = V4L2_CID_USER_ESP_ISP_DPC_STATIC,
+        .type = V4L2_CTRL_TYPE_U8,
+        .maximum = UINT8_MAX,
+        .minimum = 0,
+        .step = 1,
+        .elems = sizeof(esp_video_isp_dpc_static_t),
+        .nr_of_dims = 1,
+        .default_value = 0,
+        .name = "DPC Static",
     },
 #endif
     {
@@ -1430,7 +1451,25 @@ static esp_err_t isp_start_dpc(struct isp_video *isp_video)
         return ESP_OK;
     }
 
-    ISP_CONFIGURE_HANDLE(esp_isp_dpc_dynamic_configure(isp_video->isp_proc, &isp_video->dpc_config.dynamic), "DPC dynamic");
+    if (!isp_video->dpc_dyn_config.enable && !isp_video->dpc_static_config.enable) {
+        return ESP_OK;
+    }
+
+    if (isp_video->dpc_dyn_config.enable) {
+        ISP_CONFIGURE_HANDLE(esp_isp_dpc_dynamic_configure(isp_video->isp_proc, &isp_video->dpc_dyn_config.dynamic), "DPC dynamic");
+    } else {
+        isp_ll_dpc_enable_dynamic_correction(isp_video->isp_proc->hal.hw, false);
+    }
+
+    if (isp_video->dpc_static_config.enable) {
+        ISP_CONFIGURE_HANDLE(esp_isp_dpc_static_configure(isp_video->isp_proc, &isp_video->dpc_static_config.static_cfg), "DPC static");
+    } else {
+        esp_isp_dpc_static_config_t empty_static = {
+            .dead_pixel_coords = NULL,
+            .dead_pixel_count = 0,
+        };
+        ISP_CONFIGURE_HANDLE(esp_isp_dpc_static_configure(isp_video->isp_proc, &empty_static), "DPC static");
+    }
 
     esp_isp_dpc_config_t common_config = {0};
 #if ESP_VIDEO_ISP_DEVICE_ONCE_CONFIG
@@ -1462,6 +1501,51 @@ static esp_err_t isp_stop_dpc(struct isp_video *isp_video)
 
     ESP_RETURN_ON_ERROR(esp_isp_dpc_disable(isp_video->isp_proc), TAG, "failed to disable DPC");
     isp_video->dpc_started = false;
+
+    return ESP_OK;
+}
+
+static int isp_dpc_coord_cmp(const esp_isp_dpc_pixel_coord_t *a, const esp_isp_dpc_pixel_coord_t *b)
+{
+    if (a->y < b->y || (a->y == b->y && a->x < b->x)) {
+        return -1;
+    }
+    if (a->y > b->y || (a->y == b->y && a->x > b->x)) {
+        return 1;
+    }
+    return 0;
+}
+
+static esp_err_t isp_check_dpc_static_config(struct isp_video *isp_video, const esp_video_isp_dpc_static_t *dpc_static)
+{
+    const esp_isp_dpc_static_config_t *cfg = &dpc_static->static_cfg;
+
+    ESP_RETURN_ON_FALSE(cfg->dead_pixel_count <= ESP_ISP_DPC_MAX_DEAD_PIXELS,
+                        ESP_ERR_INVALID_ARG, TAG, "dead_pixel_count %" PRIu32 " exceeds max %d",
+                        cfg->dead_pixel_count, ESP_ISP_DPC_MAX_DEAD_PIXELS);
+    ESP_RETURN_ON_FALSE(cfg->dead_pixel_count == 0 || cfg->dead_pixel_coords != NULL,
+                        ESP_ERR_INVALID_ARG, TAG, "dead_pixel_coords is NULL while dead_pixel_count > 0");
+
+    uint32_t h_res = 0;
+    uint32_t v_res = 0;
+    if (isp_video->isp_proc) {
+        h_res = META_VIDEO_GET_FORMAT_WIDTH(isp_video->video);
+        v_res = META_VIDEO_GET_FORMAT_HEIGHT(isp_video->video);
+    }
+
+    for (uint32_t i = 0; i < cfg->dead_pixel_count; i++) {
+        const esp_isp_dpc_pixel_coord_t *coord = &cfg->dead_pixel_coords[i];
+
+        if (h_res > 0 && v_res > 0) {
+            ESP_RETURN_ON_FALSE(coord->x < h_res && coord->y < v_res,
+                                ESP_ERR_INVALID_ARG, TAG,
+                                "dead pixel (%u, %u) is outside the input frame %ux%u",
+                                coord->x, coord->y, (unsigned)h_res, (unsigned)v_res);
+        }
+        ESP_RETURN_ON_FALSE(i == 0 || isp_dpc_coord_cmp(coord, &cfg->dead_pixel_coords[i - 1]) > 0,
+                            ESP_ERR_INVALID_ARG, TAG,
+                            "dead pixel coordinates must be unique and sorted by y/x");
+    }
 
     return ESP_OK;
 }
@@ -1633,7 +1717,7 @@ static esp_err_t isp_start_pipeline(struct isp_video *isp_video)
 #endif
 
 #if ESP_VIDEO_ISP_DEVICE_DPC
-    if (isp_video->dpc_config.enable) {
+    if (isp_video->dpc_dyn_config.enable || isp_video->dpc_static_config.enable) {
         ESP_GOTO_ON_ERROR(isp_start_dpc(isp_video), fail_8, TAG, "failed to start DPC");
     }
 #endif
@@ -2126,17 +2210,61 @@ static esp_err_t isp_video_set_ext_ctrl(struct esp_video *video, const struct v4
 #endif
 #if ESP_VIDEO_ISP_DEVICE_DPC
         case V4L2_CID_USER_ESP_ISP_DPC_DYNAMIC: {
-            esp_video_isp_dpc_dynamic_t *dpc = (esp_video_isp_dpc_dynamic_t *)ctrl->p_u8;
+            ESP_GOTO_ON_FALSE(ctrl->p_u8 != NULL && ctrl->size >= sizeof(esp_video_isp_dpc_dynamic_t),
+                              ESP_ERR_INVALID_ARG, exit, TAG, "invalid dynamic DPC control buffer");
+            const esp_video_isp_dpc_dynamic_t *dpc = (const esp_video_isp_dpc_dynamic_t *)ctrl->p_u8;
 
-            isp_video->dpc_config = *dpc;
-            if (dpc->enable) {
-                if (ISP_STARTED(isp_video)) {
+            isp_video->dpc_dyn_config = *dpc;
+            if (ISP_STARTED(isp_video)) {
+                if (isp_video->dpc_dyn_config.enable || isp_video->dpc_static_config.enable) {
                     ESP_GOTO_ON_ERROR(isp_reconfigure_dpc(isp_video), exit, TAG, "failed to reconfigure DPC");
-                }
-            } else {
-                if (ISP_STARTED(isp_video)) {
+                } else {
                     ESP_GOTO_ON_ERROR(isp_stop_dpc(isp_video), exit, TAG, "failed to stop DPC");
                 }
+            }
+            break;
+        }
+        case V4L2_CID_USER_ESP_ISP_DPC_STATIC: {
+            ESP_GOTO_ON_FALSE(ctrl->p_u8 != NULL && ctrl->size >= sizeof(esp_video_isp_dpc_static_t),
+                              ESP_ERR_INVALID_ARG, exit, TAG, "invalid static DPC control buffer");
+            const esp_video_isp_dpc_static_t *dpc_static = (const esp_video_isp_dpc_static_t *)ctrl->p_u8;
+            esp_video_isp_dpc_static_t prev_static = isp_video->dpc_static_config;
+            esp_isp_dpc_pixel_coord_t *stored_coords = (esp_isp_dpc_pixel_coord_t *)prev_static.static_cfg.dead_pixel_coords;
+
+            /* 1. Validate and apply candidate parameters */
+            if (dpc_static->enable) {
+                ESP_GOTO_ON_ERROR(isp_check_dpc_static_config(isp_video, dpc_static), exit, TAG, "invalid static DPC config");
+                isp_video->dpc_static_config.static_cfg = dpc_static->static_cfg;
+            }
+            isp_video->dpc_static_config.enable = dpc_static->enable;
+
+            /* 2. Reconfigure hardware if ISP is started; restore cached config on failure */
+            if (ISP_STARTED(isp_video)) {
+                if (isp_video->dpc_dyn_config.enable || isp_video->dpc_static_config.enable) {
+                    ret = isp_reconfigure_dpc(isp_video);
+                } else {
+                    ret = isp_stop_dpc(isp_video);
+                }
+
+                if (ret != ESP_OK) {
+                    ESP_LOGE(TAG, "failed to apply static DPC: 0x%x", ret);
+                    isp_video->dpc_static_config = prev_static;
+                    if (isp_video->dpc_dyn_config.enable || isp_video->dpc_static_config.enable) {
+                        isp_reconfigure_dpc(isp_video);
+                    } else {
+                        isp_stop_dpc(isp_video);
+                    }
+                    goto exit;
+                }
+            }
+
+            /* 3. Commit coordinates into pre-allocated buffer */
+            if (dpc_static->enable) {
+                if (dpc_static->static_cfg.dead_pixel_count > 0) {
+                    memcpy(stored_coords, dpc_static->static_cfg.dead_pixel_coords,
+                           dpc_static->static_cfg.dead_pixel_count * sizeof(esp_isp_dpc_pixel_coord_t));
+                }
+                isp_video->dpc_static_config.static_cfg.dead_pixel_coords = stored_coords;
             }
             break;
         }
@@ -2334,7 +2462,18 @@ static esp_err_t isp_video_get_ext_ctrl(struct esp_video *video, struct v4l2_ext
         case V4L2_CID_USER_ESP_ISP_DPC_DYNAMIC: {
             esp_video_isp_dpc_dynamic_t *dpc = (esp_video_isp_dpc_dynamic_t *)ctrl->p_u8;
 
-            *dpc = isp_video->dpc_config;
+            *dpc = isp_video->dpc_dyn_config;
+            break;
+        }
+        case V4L2_CID_USER_ESP_ISP_DPC_STATIC: {
+            if (ctrl->p_u8 == NULL || ctrl->size < sizeof(esp_video_isp_dpc_static_t)) {
+                ESP_LOGE(TAG, "invalid static DPC control buffer");
+                ret = ESP_ERR_INVALID_ARG;
+                break;
+            }
+            esp_video_isp_dpc_static_t *dpc_static = (esp_video_isp_dpc_static_t *)ctrl->p_u8;
+
+            *dpc_static = isp_video->dpc_static_config;
             break;
         }
 #endif
@@ -2487,10 +2626,35 @@ esp_err_t esp_video_create_isp_video_device(void)
         return ESP_ERR_NO_MEM;
     }
 
+#if ESP_VIDEO_ISP_DEVICE_DPC
+    /*
+     * Pre-allocate dead_pixel_coords buffer during device creation to reduce
+     * runtime memory allocations/frees and lower memory fragmentation risk.
+     */
+    esp_isp_dpc_pixel_coord_t *dpc_coords = NULL;
+#if CONFIG_SPIRAM
+    dpc_coords = heap_caps_calloc(ESP_ISP_DPC_MAX_DEAD_PIXELS, sizeof(esp_isp_dpc_pixel_coord_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    if (!dpc_coords) {
+        dpc_coords = heap_caps_calloc(ESP_ISP_DPC_MAX_DEAD_PIXELS, sizeof(esp_isp_dpc_pixel_coord_t), ISP_MEM_CAPS);
+    }
+    if (!dpc_coords) {
+        vSemaphoreDelete(isp_video->mutex);
+        return ESP_ERR_NO_MEM;
+    }
+    isp_video->dpc_static_config.static_cfg.dead_pixel_coords = dpc_coords;
+    isp_video->dpc_static_config.static_cfg.dead_pixel_count = 0;
+#endif
+
     isp_video->spinlock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
 
     isp_video->video = esp_video_create(ISP_NAME, ESP_VIDEO_ISP1_DEVICE_ID, &s_isp_video_ops, isp_video, caps, device_caps);
     if (!isp_video->video) {
+#if ESP_VIDEO_ISP_DEVICE_DPC
+        heap_caps_free((void *)isp_video->dpc_static_config.static_cfg.dead_pixel_coords);
+        isp_video->dpc_static_config.static_cfg.dead_pixel_coords = NULL;
+#endif
         vSemaphoreDelete(isp_video->mutex);
         return ESP_FAIL;
     }
@@ -2522,6 +2686,9 @@ esp_err_t esp_video_destroy_isp_video_device(void)
         return ret;
     }
 
+#if ESP_VIDEO_ISP_DEVICE_DPC
+    heap_caps_free((void *)s_isp_video.dpc_static_config.static_cfg.dead_pixel_coords);
+#endif
     vSemaphoreDelete(s_isp_video.mutex);
     memset(&s_isp_video, 0, sizeof(struct isp_video));
 

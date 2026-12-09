@@ -13,6 +13,7 @@
 - Added `examples/fast_startup/nvs` to keep IPA state in NVS across power off, save the first frame on the next boot to the SD card, and rewrite NVS only when brightness or color temperature has changed beyond a threshold
 - Added `examples/software_aov/deep_sleep` and `examples/software_aov/light_sleep` (ESP-IDF >= 5.5.2), a software AOV flow rather than hardware-native AOV. The application captures one frame per cycle and sleeps for a menuconfig interval in milliseconds, so the same schedule can run on MIPI-CSI, DVP, or another camera interface. Successive frames are separated by that sleep and restart gap. The examples cover low-rate capture and sleep only, not recognition or analysis. Deep sleep restores IPA state from RTC memory after timer wakeup; light sleep keeps that state in RAM and reapplies it on the next STREAMON. If light sleep fails while the stream is on, it stops the stream before releasing buffers
 - Updated to use esp_sccb_intf 1.1.*
+- Added `V4L2_CID_USER_ESP_ISP_DPC_STATIC` to read and write static dead-pixel coordinates. When static DPC is enabled, the control rejects a count above the LUT size, a NULL coordinate array, coordinates outside the input frame when an ISP processor is attached, and coordinates that are not unique in ascending y/x order
 
 ## 2.6.0
 

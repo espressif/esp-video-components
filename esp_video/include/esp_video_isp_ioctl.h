@@ -63,6 +63,7 @@ extern "C" {
 #define V4L2_CID_USER_ESP_ISP_HIST           (V4L2_CID_USER_ESP_ISP_BASE + 0x000d)   /*!< Histogram V4L2 controller ID */
 
 #define V4L2_CID_USER_ESP_ISP_DPC_DYNAMIC    (V4L2_CID_USER_ESP_ISP_BASE + 0x000e)   /*!< DPC dynamic configuration V4L2 controller ID */
+#define V4L2_CID_USER_ESP_ISP_DPC_STATIC     (V4L2_CID_USER_ESP_ISP_BASE + 0x000f)   /*!< DPC static configuration V4L2 controller ID */
 
 /**
  * @brief ESP32XXX ISP image statistics output, data type is "esp_ipa_stats_t"
@@ -308,6 +309,19 @@ typedef struct esp_video_isp_dpc_dynamic {
 
     esp_isp_dpc_dynamic_config_t dynamic;       /*!< DPC dynamic configuration */
 } esp_video_isp_dpc_dynamic_t;
+
+/**
+ * @brief Static DPC configuration.
+ *
+ * @note Maps to esp_isp_dpc_static_configure() / esp_isp_dpc_configure() / esp_isp_dpc_enable().
+ *       On VIDIOC_S_EXT_CTRLS, the driver copies the dead pixel coordinate array into internal storage.
+ *       On VIDIOC_G_EXT_CTRLS, dead_pixel_coords points to the driver's internal storage.
+ */
+typedef struct esp_video_isp_dpc_static {
+    bool enable;                                /*!< true: enable static DPC, false: disable static DPC */
+
+    esp_isp_dpc_static_config_t static_cfg;     /*!< Static DPC configuration */
+} esp_video_isp_dpc_static_t;
 #endif /* ESP_VIDEO_ISP_DEVICE_DPC */
 
 /**
