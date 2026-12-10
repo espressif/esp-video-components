@@ -1,0 +1,48 @@
+menu "Example Configuration"
+
+    choice SLS_TEST_DEVICE
+        prompt "SLS device under test"
+        default SLS_TEST_TCS3448
+        help
+            Only one SLS sensor is built and tested at a time. Select the
+            device present on the SCCB bus; the matching driver and I2C
+            address are used by the shared periodic-sample test case.
+
+        config SLS_TEST_TCS3448
+            bool "TCS3448"
+            depends on ("$(IDF_VERSION)" >= "5.5.5")
+            select CAM_SLS_TCS3448
+            select FREERTOS_USE_TIMERS
+            help
+                ams OSRAM TCS3448 (I2C 0x59). Combined spectrum + 50/60 Hz flicker.
+
+        config SLS_TEST_AS7341
+            bool "AS7341"
+            depends on ("$(IDF_VERSION)" >= "5.5.5")
+            select CAM_SLS_AS7341
+            select FREERTOS_USE_TIMERS
+            help
+                ams OSRAM AS7341 (I2C 0x39). Combined 10CH spectrum + 50/60 Hz flicker.
+    endchoice
+
+    menu "SCCB Configuration"
+        config SCCB0_SCL
+            int "SCCB0 SCL GPIO Num"
+            default 22
+            help
+                GPIO number for SCCB clock line.
+
+        config SCCB0_SDA
+            int "SCCB0 SDA GPIO Num"
+            default 21
+            help
+                GPIO number for SCCB data line.
+
+        config SCCB0_FREQUENCY
+            int "SCCB0 Frequency"
+            default 100000
+            help
+                SCCB clock frequency.
+    endmenu
+
+endmenu

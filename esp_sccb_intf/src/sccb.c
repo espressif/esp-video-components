@@ -138,6 +138,18 @@ esp_err_t esp_sccb_transmit_receive_reg_a16v8(esp_sccb_io_handle_t io_handle, ui
     return io_handle->transmit_receive_reg_a16v8(io_handle, data, 2, reg_val, 1, ESP_SCCB_TRANS_DEALY);
 }
 
+esp_err_t esp_sccb_transmit_receive_reg_a8(esp_sccb_io_handle_t io_handle, uint8_t reg_addr, uint8_t *buf, size_t size)
+{
+    ESP_RETURN_ON_FALSE(io_handle, ESP_ERR_INVALID_ARG, TAG, "invalid argument: null pointer");
+    ESP_RETURN_ON_FALSE(io_handle->transmit_receive_reg_a8v8, ESP_ERR_NOT_SUPPORTED, TAG, "controller driver function not supported");
+    ESP_RETURN_ON_FALSE(buf && size > 0, ESP_ERR_INVALID_ARG, TAG, "invalid argument: buf null or size zero");
+
+    uint8_t data[1] = {0};
+    data[0] = reg_addr & 0xff;
+
+    return io_handle->transmit_receive_reg_a8v8(io_handle, data, 1, buf, size, ESP_SCCB_TRANS_DEALY);
+}
+
 esp_err_t esp_sccb_transmit_receive_reg_a8v16(esp_sccb_io_handle_t io_handle, uint8_t reg_addr, uint16_t *reg_val)
 {
     esp_err_t ret = ESP_OK;

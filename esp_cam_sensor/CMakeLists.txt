@@ -24,6 +24,9 @@ if(CONFIG_SOC_ISP_SUPPORTED)
     list(APPEND srcs "src/esp_cam_als_detect.c" "src/esp_cam_als.c" "src/esp_cam_led_detect.c" "src/esp_cam_led.c")
 endif()
 
+# SLS is SCCB/I2C only; no ISP dependency.
+list(APPEND srcs "src/esp_cam_sls_detect.c" "src/esp_cam_sls.c")
+
 if(CONFIG_CAMERA_OV2640)
     list(APPEND srcs "sensors/ov2640/ov2640.c")
     list(APPEND include_dirs "sensors/ov2640/include")
@@ -278,6 +281,27 @@ endif()
 if(CONFIG_CAM_ALS_PT1411)
     list(APPEND srcs "als/pt1411/pt1411.c")
     list(APPEND include_dirs "als/pt1411/include")
+endif()
+
+if(CONFIG_CAM_SLS_TCS3448 OR CONFIG_CAM_SLS_AS7341 OR CONFIG_CAMERA_SLS_DEVICE_USED)
+    # SLS uses FreeRTOS software timers + xTimerPendFunctionCall; require IDF >= 5.5.5
+    # (FREERTOS_USE_TIMERS is select'd from Kconfig on that baseline and newer).
+    if(NOT "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" VERSION_GREATER_EQUAL "5.5.5")
+        message(FATAL_ERROR "Camera SLS (TCS3448/AS7341) requires ESP-IDF >= 5.5.5 "
+                            "(current ${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH})")
+    endif()
+endif()
+
+if(CONFIG_CAM_SLS_TCS3448)
+    list(APPEND srcs "sls/tcs3448/tcs3448.c")
+    list(APPEND include_dirs "sls/tcs3448/include")
+    list(APPEND priv_include_dirs "sls/tcs3448/private_include")
+endif()
+
+if(CONFIG_CAM_SLS_AS7341)
+    list(APPEND srcs "sls/as7341/as7341.c")
+    list(APPEND include_dirs "sls/as7341/include")
+    list(APPEND priv_include_dirs "sls/as7341/private_include")
 endif()
 
 if(CONFIG_CAM_LED_IR2835)

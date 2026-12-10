@@ -107,11 +107,13 @@ typedef enum {
  * - IRCUT:  0x1020 ~
  * - ALS:    0x1040 ~
  * - LED:    0x1060 ~
+ * - SLS:    0x1080 ~
  */
 #define ESP_CAM_MOTOR_ERR_OFFSET                    0x1000
 #define ESP_CAM_IRCUT_ERR_OFFSET                    0x1020
 #define ESP_CAM_ALS_ERR_OFFSET                      0x1040
 #define ESP_CAM_LED_ERR_OFFSET                      0x1060
+#define ESP_CAM_SLS_ERR_OFFSET                      0x1080
 
 #define SENSOR_ISP_INFO_VERSION_DEFAULT             (1)
 
@@ -135,6 +137,7 @@ typedef enum {
 #define ESP_CAM_SENSOR_CID_CLASS_MOTOR              6   /*!< Camera sensor (AF)motor control ID class */
 #define ESP_CAM_SENSOR_CID_CLASS_IRCUT              7   /*!< Camera sensor IRCUT control ID class */
 #define ESP_CAM_SENSOR_CID_CLASS_ALS                8   /*!< Camera sensor Ambient Light Sensor control ID class */
+#define ESP_CAM_SENSOR_CID_CLASS_SLS                9   /*!< Camera sensor Spectral Light Sensor control ID class */
 
 /**
  * @brief Camera sensor default class's control ID
@@ -223,12 +226,14 @@ typedef enum {
  * - IRCUT:  +0x20 → base 0x40, range 0x40 ~ 0x4F
  * - ALS:    +0x30 → base 0x50, range 0x50 ~ 0x5F
  * - LED:    +0x40 → base 0x60, range 0x60 ~ 0x6F
+ * - SLS:    +0x50 → base 0x70, range 0x70 ~ 0x7F
  */
 #define ESP_CAM_SUBDEV_IOC_NUM                      (0x10)
 #define ESP_CAM_MOTOR_IOC_OFFSET                    (0x01)
 #define ESP_CAM_IRCUT_IOC_OFFSET                    (0x20)
 #define ESP_CAM_ALS_IOC_OFFSET                      (0x30)
 #define ESP_CAM_LED_IOC_OFFSET                      (0x40)
+#define ESP_CAM_SLS_IOC_OFFSET                      (0x50)
 
 /*
  * @biref Camera sensor parameter description

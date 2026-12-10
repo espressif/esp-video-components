@@ -1,0 +1,12 @@
+esp_cam_sensor/test_apps/sls_test:
+  disable:
+    - if: IDF_VERSION < "5.5.5"
+      temporary: false
+      reason: SLS DUT / FreeRTOS software timers require ESP-IDF >= 5.5.5
+    - if: IDF_TARGET not in ["esp32p4"]
+      temporary: true
+      reason: CI board with TCS3448 currently only on esp32p4 (SLS itself has no ISP dependency)
+  depends_components:
+    - esp_cam_sensor
+    - esp_sccb_intf
+

@@ -150,6 +150,25 @@ esp_err_t esp_sccb_transmit_receive_reg_a16v8(esp_sccb_io_handle_t io_handle, ui
 esp_err_t esp_sccb_transmit_receive_reg_a8v16(esp_sccb_io_handle_t io_handle, uint8_t reg_addr, uint16_t *reg_val);
 
 /**
+ * @brief Perform a write-read transaction for 8-bit reg_addr and variable-length data.
+ *
+ * Sends the register address, then reads @p size bytes into @p buf in a single
+ * combined transaction. The byte order of the received data is not modified.
+ * Suitable for block/burst reads on devices with auto-incrementing register
+ * pointers (e.g. TCS3448 ASTATUS + 36-byte channel burst).
+ *
+ * @param[in] handle SCCB IO handle
+ * @param[in] reg_addr address to send on the sccb bus.
+ * @param[out] buf Data bytes received from sccb bus.
+ * @param[in] size Number of bytes to receive, must be > 0.
+ * @return
+ *      - ESP_OK: sccb transmit-receive success
+ *      - ESP_ERR_INVALID_ARG: sccb transmit parameter invalid.
+ *      - ESP_ERR_NOT_SUPPORTED: The controller driver does not support combined write-read transactions.
+ */
+esp_err_t esp_sccb_transmit_receive_reg_a8(esp_sccb_io_handle_t io_handle, uint8_t reg_addr, uint8_t *buf, size_t size);
+
+/**
  * @brief Perform a write-read transaction for 16-bit reg_addr and 16-bit reg_val.
  *
  * @param[in] io_handle SCCB IO handle

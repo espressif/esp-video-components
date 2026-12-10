@@ -1,0 +1,48 @@
+menuconfig CAM_SLS_TCS3448
+    bool "TCS3448"
+    default n
+    depends on ("$(IDF_VERSION)" >= "5.5.5")
+    select CAMERA_SLS_DEVICE_USED
+    select FREERTOS_USE_TIMERS
+    help
+        Enable support for the ams OSRAM TCS3448 14-channel multi-spectral sensor.
+        Requires ESP-IDF >= 5.5.5 and FreeRTOS software timers (CONFIG_FREERTOS_USE_TIMERS).
+
+if CAM_SLS_TCS3448
+    config TCS3448_DEFAULT_SAMPLE_RATE_TICKS
+        int "Default sampling period (FreeRTOS ticks)"
+        range 1 10000
+        default 500
+        help
+            Default background sampling interval in FreeRTOS ticks.
+            Spectral auto-SMUX 18-channel measurements typically need hundreds of
+            milliseconds; keep this large enough for one full conversion cycle.
+
+    choice TCS3448_DEFAULT_FORMAT
+        prompt "Default power-on working format"
+        default TCS3448_COMBINED_18CH_FORMAT
+        help
+            Select the TCS3448 working format loaded at detect/power-on.
+            Combined formats run ALS and on-chip 50/60 Hz flicker in parallel
+            (ENABLE = PON | ALS_EN | FDEN). After detect, query channel_count
+            and caps via ESP_CAM_SLS_IOCTL_GET_INFO. Spectrum samples include
+            ADC counts and gain/tint-normalized basic values.
+
+        config TCS3448_COMBINED_18CH_FORMAT
+            bool "Combined 18-channel (spectrum + 50/60 Hz)"
+            help
+                auto_smux=18. Full named spectral set (13 channels) + flicker.
+                Slowest (3 ADC cycles per sample).
+
+        config TCS3448_COMBINED_12CH_FORMAT
+            bool "Combined 12-channel (spectrum + 50/60 Hz)"
+            help
+                auto_smux=12. Partial spectral set (9 named channels) + flicker.
+
+        config TCS3448_COMBINED_6CH_FORMAT
+            bool "Combined 6-channel (spectrum + 50/60 Hz)"
+            help
+                auto_smux=6. Minimal spectral set (5 named channels) + flicker.
+                Fastest.
+    endchoice
+endif
