@@ -45,3 +45,4 @@ By using ESP-Video-Components, you can build vision applications efficiently.
    Technology Selection <Technology_Selection>
    Disclaimer <disclaimer>
    Changelog <Changelog>
+   FAQ <FAQ/index>
