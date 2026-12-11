@@ -157,7 +157,7 @@ esp_err_t esp_sccb_transmit_receive_reg_a8v16(esp_sccb_io_handle_t io_handle, ui
  * Suitable for block/burst reads on devices with auto-incrementing register
  * pointers (e.g. TCS3448 ASTATUS + 36-byte channel burst).
  *
- * @param[in] handle SCCB IO handle
+ * @param[in] io_handle SCCB IO handle
  * @param[in] reg_addr address to send on the sccb bus.
  * @param[out] buf Data bytes received from sccb bus.
  * @param[in] size Number of bytes to receive, must be > 0.
