@@ -38,3 +38,9 @@ Version 0.4.2 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 - Added camera control bus API descriptions.
+
+Version 0.4.3 (2026-12-11)
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Added the :doc:`ESP Video FAQ <FAQ/index>` section, summarizing common problems and answers during ESP Video development.
+- Fixed some API parameter descriptions in the esp_sccb_intf component.
