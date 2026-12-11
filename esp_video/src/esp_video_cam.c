@@ -610,7 +610,8 @@ static bool led_supported(esp_video_cam_t *cam, const struct control_map *map)
     return cam->led != NULL;
 }
 
-static esp_err_t led_get_range(esp_video_cam_t *cam, uint32_t *min_brightness, uint32_t *max_brightness)
+static esp_err_t led_get_range(esp_video_cam_t *cam, uint32_t *min_brightness, uint32_t *max_brightness,
+                               uint32_t *step)
 {
     esp_err_t ret;
     esp_cam_led_dev_info_t info;
@@ -623,6 +624,9 @@ static esp_err_t led_get_range(esp_video_cam_t *cam, uint32_t *min_brightness, u
 
     *min_brightness = info.brightness_range_min;
     *max_brightness = info.brightness_range_max;
+    if (step) {
+        *step = info.brightness_range_step ? info.brightness_range_step : 1;
+    }
     return ESP_OK;
 }
 
@@ -643,7 +647,7 @@ static esp_err_t led_set(esp_video_cam_t *cam, const struct control_map *map, st
         return ESP_ERR_INVALID_ARG;
     }
 
-    ret = led_get_range(cam, &min_brightness, &max_brightness);
+    ret = led_get_range(cam, &min_brightness, &max_brightness, NULL);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -687,24 +691,23 @@ static esp_err_t led_query(esp_video_cam_t *cam, const struct control_map *map, 
     esp_err_t ret;
     uint32_t min_brightness;
     uint32_t max_brightness;
+    uint32_t step;
     esp_cam_sensor_param_desc_t qdesc = {
         .type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER,
-        .number = {
-            .step = 1,
-        },
     };
 
     if (!cam->led) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    ret = led_get_range(cam, &min_brightness, &max_brightness);
+    ret = led_get_range(cam, &min_brightness, &max_brightness, &step);
     if (ret != ESP_OK) {
         return ret;
     }
 
     qdesc.number.minimum = (int32_t)min_brightness;
     qdesc.number.maximum = (int32_t)max_brightness;
+    qdesc.number.step = step;
     qdesc.default_value = (int32_t)min_brightness;
     return fill_query_ext_ctrl(qctrl, map->name, &qdesc);
 }

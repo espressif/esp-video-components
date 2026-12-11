@@ -16,12 +16,8 @@ extern "C" {
 
 /**
  * @brief Schema version stored in esp_ipa_state_t::version.
- *
- * Version 2 stores the LSC table already written separately from the open
- * color-temperature lookup. A version 1 snapshot is rejected before the CRC
- * is read.
  */
-#define ESP_IPA_STATE_VERSION 2
+#define ESP_IPA_STATE_VERSION 3
 
 /** @brief AWB reference records kept in esp_ipa_awb_ref_scan_state_t::rec. */
 #define ESP_IPA_AWB_REF_MAX     64
@@ -133,6 +129,7 @@ typedef struct {
 typedef struct {
     uint8_t state;                  /*!< IR switch state */
     uint8_t ir_enable;              /*!< IR cut / illuminator enable */
+    uint32_t brightness;            /*!< Last published IR LED brightness, in sensor units */
 } esp_ipa_ir_state_t;
 
 /**

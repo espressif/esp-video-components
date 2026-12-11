@@ -1326,7 +1326,17 @@ Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS
             "matrix": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         },
         "night_red_gain": 1.0,
-        "night_blue_gain": 1.0
+        "night_blue_gain": 1.0,
+        "brightness_adjust":
+        {
+            "enable": true,
+            "start": 50,
+            "factor_threshold": 40,
+            "ratio_step_min": 0.1,
+            "min_limited": 5,
+            "step_min_count": 5,
+            "luma_env": "env.luma.org_avg"
+        }
     }
 }
 ```
@@ -1339,14 +1349,22 @@ Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS
 | day_luma_threshold | Float | / | Day environment luma threshold. Bright when luma is greater |
 | day_switch_night_time_us | Integer | >=0 | After saturation, night color and the IR flag are published, wait this long before night-leave timing starts, microseconds. Omitted key is `0`. The IR-CUT is not held off for this wait |
 | day_keep_time_us | Integer | >=0 | Dark must hold this long before leaving day, microseconds |
-| night_ir_factor | Float | / | Multiply environment luma at night before the threshold compare. Omitted key is `1.0` |
-| night_luma_threshold | Float | / | Night environment luma threshold. Bright when `luma * night_ir_factor` is greater |
+| night_ir_factor | Float | / | Multiply environment luma at night before the threshold compare. Applied when brightness control is omitted or disabled. When brightness control is enabled, applied only while the current IR LED brightness is greater than `factor_threshold`. Omitted key is `1.0` |
+| night_luma_threshold | Float | / | Night environment luma threshold. Bright when luma is greater. `night_ir_factor` is applied first when brightness control is omitted or disabled, and when it is enabled only while the IR LED brightness is greater than `factor_threshold` |
 | night_switch_day_time_us | Integer | >=0 | Wait after the IR lamp turns off and before CCM, color temperature, saturation and the night image blocks start again, microseconds. Omitted key is `0` |
 | night_keep_time_us | Integer | >=0 | Bright luma and non-zero AWB R and G must hold this long before leaving night, microseconds |
 | night_awb | Object | / | AWB statistics window written when the switch to night starts. `green`/`rg`/`bg` each have `max` and `min` |
 | night_ccm | Object | / | CCM written when the switch to night starts. `matrix` has 9 elements, row-major |
 | night_red_gain | Float | / | Red gain written when the switch to night starts |
 | night_blue_gain | Float | / | Blue gain written when the switch to night starts |
+| brightness_adjust | Object | / | Optional IR LED brightness control. Omitted object leaves the LED at the sensor maximum and does not adjust brightness |
+| brightness_adjust.enable | Boolean | / | Apply this brightness configuration. Omitted key is `false`. `false` is the same as omitting `brightness_adjust` |
+| brightness_adjust.start | Integer | >=0 | IR LED brightness written when night starts. `0` publishes the sensor maximum. Omitted key is `50` |
+| brightness_adjust.factor_threshold | Integer | >=0 | Used only while brightness control is enabled. Apply `night_ir_factor` when the current IR LED brightness is greater than this value, and skip it otherwise. Omitted or disabled brightness control always applies the factor. Omitted key is `40` |
+| brightness_adjust.ratio_step_min | Float | >=0 | Minimum `abs(brightness ratio - 1)` that changes the IR LED. A smaller change leaves exposure and gain to AGC. Omitted key is `0.1` |
+| brightness_adjust.min_limited | Integer | >=0 | Lowest IR LED brightness this product publishes. Hardware `min` above this value disables brightness adjustment, and `0` disables it. Omitted key is `5` |
+| brightness_adjust.step_min_count | Integer | >=0 | Minimum `(max - min) / step` before brightness adjustment is allowed. Omitted key is `5` |
+| brightness_adjust.luma_env | String | / | Environment luma read while adjusting the IR LED. Omit the key to use `env.luma.org_avg`. JSON `null` or the string `NULL` is C `NULL`, and that frame has no luma. This must be real-time data from the current frame. Do not use an algorithm output that has phase delay. `env.luma.org_avg` is the current frame. `env.luma.avg` is the FIR result and lags the current frame |
 | night_bf | Object | / | Optional night Bayer filter `level` and 3x3 `matrix`. Omitted key keeps ADN. A nested `night_image` object is rejected |
 | night_demosaic | Object | / | Optional night demosaic `gradient_ratio`. Omitted key keeps ADN |
 | night_sharpen | Object | / | Optional night sharpen `h_thresh`, `l_thresh`, `h_coeff`, `m_coeff` and 3x3 `matrix`. Omitted key keeps AEN |
@@ -1358,7 +1376,9 @@ When the `luma_env` key is omitted, it becomes `env.luma.avg`. JSON `null` and t
 
 Day is bright when luma is greater than `day_luma_threshold`. Dark must stay at or below that value for `day_keep_time_us`. That frame writes saturation `0` and stops later saturation updates with `ESP_IPA_ACC_S_SAT_STATUS`. It also stops AWB (`ESP_IPA_AWB_S_STATUS`), IAN color-temperature estimation (`ESP_IPA_IAN_S_CT_STATUS`) and CCM (`ESP_IPA_ACC_S_CCM_STATUS`), writes `night_awb`, `night_ccm`, `night_red_gain` and `night_blue_gain`, and sets `metadata.ir_enable` (`IPA_METADATA_FLAGS_IR`). The pipeline applies saturation before the IR-CUT, and the IR-CUT takes its own switching time, so these flags are one step. This frame also calls `ESP_IPA_AGC_S_RESET_TOTAL_GAIN` once. The filtered total gain becomes 0, and AGC ignores the next `exposure_frame_delay` frames so the dark-scene gain is not filtered down frame by frame and is not written back from a frame still exposed before the lamp. `day_switch_night_time_us` then holds the night state before night-leave timing starts. A zero wait enters that state on the next process. The IR-CUT is not held off during the wait.
 
-Night multiplies luma by `night_ir_factor` and compares it with `night_luma_threshold`. A bright result also requires AWB statistics with non-zero R and G. That condition must hold for `night_keep_time_us`. A dark frame, missing luma, missing AWB, R=0, or G=0 restarts the timer.
+`brightness_adjust.luma_env` is separate from model 0 `luma_env`. Model 0 `luma_env` decides day and night and defaults to `env.luma.avg`. Brightness control reads `brightness_adjust.luma_env` and defaults to `env.luma.org_avg`. IAN writes `env.luma.org_avg` from this frame's AE statistics, gain and exposure, so it has no delay. `env.luma.avg` is that series after the `speed_param` FIR and lags the current frame. A delayed luma makes the LED chase an old frame, so do not point `brightness_adjust.luma_env` at `env.luma.avg` or at any other filtered algorithm output.
+
+Entering night writes `brightness_adjust.start` with `metadata.ir_enable` when `brightness_adjust.enable` is true and `start` is greater than 0. Otherwise it writes the sensor maximum. That frame stores the same level in the IR snapshot. A later successful brightness-ratio request replaces the stored level. Night multiplies luma by `night_ir_factor` when brightness control is omitted or disabled. When it is enabled, the factor is applied only while the current IR LED brightness is greater than `factor_threshold`. The result is then compared with `night_luma_threshold`. A bright result also requires AWB statistics with non-zero R and G. That condition must hold for `night_keep_time_us`. A dark frame, missing luma, missing AWB, R=0, or G=0 restarts the timer.
 
 The IR lamp turns off when that hold finishes, before `night_switch_day_time_us`. IR clears `metadata.ir_enable` at that moment and calls `ESP_IPA_AGC_S_RESET_TOTAL_GAIN` for every AWB model. The filtered total gain becomes 0. AGC then ignores the next `exposure_frame_delay` frames, so a frame that was still exposed under the lamp does not write the night gain back. The next frame outside the AGC hold band takes the exposure and gain of that frame. A sample inside the hold band leaves the cleared value in place. CCM, color temperature, saturation and the night image blocks stay stopped through this wait, so the ISP keeps the last night Bayer filter, demosaic, sharpen, gamma and contrast.
 

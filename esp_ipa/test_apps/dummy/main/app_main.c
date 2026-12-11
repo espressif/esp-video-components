@@ -16,7 +16,11 @@
 
 #include "esp_ipa.h"
 #include "esp_ipa_detect.h"
+#include "esp_ipa_req.h"
 #include "esp_ipa_state.h"
+
+extern esp_err_t esp_ipa_pipeline_request_base(esp_ipa_pipeline_handle_t handle, const esp_ipa_sensor_t *sensor,
+        esp_ipa_metadata_t *metadata, uint32_t req, void *data);
 
 #define TEST_MEMORY_LEAK_THRESHOLD (-256)
 
@@ -46,6 +50,7 @@ static esp_ipa_sensor_focus_t s_esp_ipa_sensor_info = {
     .start_time = 0,
     .period_in_us = 1000,
     .codes_per_step = 1,
+    .mode = 0x2,
 };
 
 static const esp_ipa_sensor_t s_esp_ipa_sensor = {
@@ -3690,6 +3695,175 @@ TEST_CASE("IR day to night transition", "[IPA][IR]")
     TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
     TEST_ASSERT_FALSE(metadata.ir_enable);
 
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+static void ir_led_range(esp_ipa_sensor_t *sensor)
+{
+    sensor->ir_led_brightness.min = 0;
+    sensor->ir_led_brightness.max = 100;
+    sensor->ir_led_brightness.step = 5;
+    sensor->ir_led_brightness.cur = 0;
+}
+
+static void ir_prepare_lamp_model(const esp_ipa_config_t *base, esp_ipa_config_t *cfg, esp_ipa_ir_config_t *ir,
+                                  esp_ipa_ir_model0_config_t *model0, const esp_ipa_ir_brightness_adjust_t *ba,
+                                  uint32_t switch_us)
+{
+    memcpy(cfg, base, sizeof(*cfg));
+    memcpy(ir, base->ir, sizeof(*ir));
+    TEST_ASSERT_NOT_NULL(ir->model0_param);
+    memcpy(model0, ir->model0_param, sizeof(*model0));
+    ir->model0_param = model0;
+    model0->luma_env = "ir_env_luma";
+    model0->night_ir_factor = 1.0f;
+    model0->day_luma_threshold = 50.0f;
+    model0->day_keep_time_us = 0;
+    model0->day_switch_night_time_us = switch_us;
+    model0->night_luma_threshold = 50.0f;
+    model0->night_keep_time_us = 0;
+    model0->night_switch_day_time_us = 0;
+    model0->ba = ba;
+    cfg->ir = ir;
+}
+
+static void ir_dark_frame(esp_ipa_pipeline_handle_t handle, esp_ipa_sensor_t *sensor, esp_ipa_metadata_t *metadata)
+{
+    esp_ipa_stats_t stats = {0};
+
+    metadata->flags = 0;
+    esp_ipa_set_float(handle->ipa_array[0], "ir_env_luma", 10.0f);
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, sensor, metadata));
+}
+
+/* Save on src and restore onto a new pipeline with the same configuration. */
+static void ir_restore_lamp_level(const esp_ipa_config_t *cfg, esp_ipa_pipeline_handle_t src,
+                                  const esp_ipa_sensor_t *sensor, uint32_t level, uint8_t ir_state)
+{
+    esp_ipa_state_t *state = calloc(1, sizeof(*state));
+    esp_ipa_pipeline_handle_t dst = NULL;
+    esp_ipa_metadata_t restored = {0};
+    esp_ipa_sensor_t fresh = *sensor;
+
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(src, sensor, state));
+    TEST_ASSERT_EQUAL_UINT8(1, state->ir.ir_enable);
+    TEST_ASSERT_EQUAL_UINT8(ir_state, state->ir.state);
+    TEST_ASSERT_EQUAL_UINT32(level, state->ir.brightness);
+
+    fresh.ir_led_brightness.cur = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_create(cfg, &dst));
+    TEST_ESP_OK(esp_ipa_pipeline_init(dst, &fresh, &restored));
+    memset(&restored, 0, sizeof(restored));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(dst, state, &fresh, &restored));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_IR, restored.flags & IPA_METADATA_FLAGS_IR);
+    TEST_ASSERT_TRUE(restored.ir_enable);
+    TEST_ASSERT_EQUAL_UINT32(level, restored.ir_brightness);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(dst));
+    free(state);
+}
+
+TEST_CASE("IR snapshot keeps the published lamp level", "[IPA][IR]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_ir_config_t ir;
+    static esp_ipa_ir_model0_config_t model0;
+    static const esp_ipa_ir_brightness_adjust_t ba_on = {
+        .enable = true,
+        .start = 50,
+        .factor_threshold = 40,
+        .ratio_step_min = 0.1f,
+        .min_limited = 5,
+        .step_min_count = 5,
+    };
+    static const esp_ipa_ir_brightness_adjust_t ba_off = {
+        .enable = false,
+        .start = 50,
+        .factor_threshold = 40,
+        .ratio_step_min = 0.1f,
+        .min_limited = 5,
+        .step_min_count = 5,
+    };
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->ir);
+
+    /* Wait still running. 0-100 step 5, start 50 is published and restored as 50. */
+    ir_prepare_lamp_model(base, &cfg, &ir, &model0, &ba_on, 1000000);
+    ir_led_range(&sensor);
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    ir_dark_frame(handle, &sensor, &metadata);
+    TEST_ASSERT_TRUE(metadata.ir_enable);
+    TEST_ASSERT_EQUAL_UINT32(50, metadata.ir_brightness);
+    ir_restore_lamp_level(&cfg, handle, &sensor, 50, 1); /* IR_STATE_DAY_SWITCH_NIGHT */
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+
+    /* Night with brightness control off. No ratio request can fill the level, so the snapshot is the sensor maximum. */
+    handle = NULL;
+    memset(&metadata, 0, sizeof(metadata));
+    sensor = s_esp_ipa_sensor;
+    ir_prepare_lamp_model(base, &cfg, &ir, &model0, &ba_off, 0);
+    ir_led_range(&sensor);
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    ir_dark_frame(handle, &sensor, &metadata);
+    TEST_ASSERT_EQUAL_UINT32(100, metadata.ir_brightness);
+    metadata.flags = 0;
+    metadata.ir_enable = false;
+    ir_dark_frame(handle, &sensor, &metadata);
+    {
+        float ratio = 0.5f;
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+
+        TEST_ASSERT_NOT_NULL(state);
+        sensor.ir_led_brightness.cur = 100;
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                          esp_ipa_pipeline_request_base(handle, &sensor, &metadata,
+                                  ESP_IPA_REQ_IR_ADJUST_BRIGHTNESS_RATIO, &ratio));
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+        TEST_ASSERT_EQUAL_UINT32(100, state->ir.brightness);
+        free(state);
+    }
+    ir_restore_lamp_level(&cfg, handle, &sensor, 100, 2); /* IR_STATE_NIGHT */
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+
+    /* First successful ratio request replaces the level stored at lamp-on. */
+    handle = NULL;
+    memset(&metadata, 0, sizeof(metadata));
+    sensor = s_esp_ipa_sensor;
+    ir_prepare_lamp_model(base, &cfg, &ir, &model0, &ba_on, 0);
+    ir_led_range(&sensor);
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    ir_dark_frame(handle, &sensor, &metadata);
+    TEST_ASSERT_EQUAL_UINT32(50, metadata.ir_brightness);
+    metadata.flags = 0;
+    metadata.ir_enable = false;
+    ir_dark_frame(handle, &sensor, &metadata);
+    {
+        float ratio = 0.5f;
+        esp_ipa_state_t *state = calloc(1, sizeof(*state));
+
+        TEST_ASSERT_NOT_NULL(state);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, state));
+        TEST_ASSERT_EQUAL_UINT8(2, state->ir.state);
+        TEST_ASSERT_EQUAL_UINT32(50, state->ir.brightness);
+        free(state);
+
+        sensor.ir_led_brightness.cur = 50;
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_request_base(handle, &sensor, &metadata,
+                    ESP_IPA_REQ_IR_ADJUST_BRIGHTNESS_RATIO, &ratio));
+        TEST_ASSERT_TRUE(metadata.ir_enable);
+        TEST_ASSERT_EQUAL_UINT32(25, metadata.ir_brightness);
+    }
+    ir_restore_lamp_level(&cfg, handle, &sensor, 25, 2); /* IR_STATE_NIGHT */
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
 

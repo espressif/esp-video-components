@@ -80,10 +80,6 @@ typedef struct esp_video_isp {
         uint8_t focus       : 1; /*!< Real V4L2_CID_FOCUS_ABSOLUTE motor present */
         uint8_t ir_led      : 1;
     } sensor_attr;
-#if CONFIG_ESP_VIDEO_ENABLE_LED_SUPPORT
-    int32_t ir_led_min;
-    int32_t ir_led_max;
-#endif
 
     TaskHandle_t task_handler;
 #if CONFIG_ISP_PIPELINE_CONTROLLER_TASK_STACK_USE_PSRAM
@@ -821,6 +817,7 @@ static void config_motor_position(esp_video_isp_t *isp, esp_ipa_metadata_t *meta
         /* Stub focus range when AF runs without a motor: advance scan state only. */
         isp->focus_info.cur_pos = metadata->focus_pos;
         isp->focus_info.start_time = 0;
+        isp->focus_info.mode = 0;
         return;
     }
 
@@ -936,14 +933,22 @@ static void config_dpc(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
 }
 #endif
 
-#if CONFIG_ESP_VIDEO_ENABLE_LED_SUPPORT && CONFIG_ESP_VIDEO_ENABLE_IRCUT_SUPPORT
-static void config_ir_led(esp_video_isp_t *isp, bool enable)
+#if CONFIG_ESP_VIDEO_ENABLE_LED_SUPPORT
+static esp_err_t set_led_brightness(esp_video_isp_t *isp, int32_t brightness, bool update_ir_state)
 {
     struct v4l2_ext_controls controls;
     struct v4l2_ext_control control[1];
+    int32_t br_min = (int32_t)isp->sensor.ir_led_brightness.min;
+    int32_t br_max = (int32_t)isp->sensor.ir_led_brightness.max;
 
     if (!isp->sensor_attr.ir_led) {
-        return;
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    if (brightness < br_min) {
+        brightness = br_min;
+    } else if (brightness > br_max) {
+        brightness = br_max;
     }
 
     memset(&controls, 0, sizeof(controls));
@@ -951,24 +956,38 @@ static void config_ir_led(esp_video_isp_t *isp, bool enable)
     controls.count = 1;
     controls.controls = control;
     control[0].id = V4L2_CID_IR_LED_BRIGHTNESS;
-    control[0].value = enable ? isp->ir_led_max : isp->ir_led_min;
+    control[0].value = brightness;
     if (ioctl(isp->cam_fd, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
-        ESP_LOGE(TAG, "failed to set IR LED");
-    } else {
-        /* IPA checks AWB G/R only while this is true. The current frame already
-         * ran with the previous state; the next cycle sees this LED state. */
-        isp->sensor.ir_led_on = enable;
-        ESP_LOGD(TAG, "IR LED set to %s", enable ? "on" : "off");
+        ESP_LOGE(TAG, "failed to set LED brightness");
+        return ESP_FAIL;
     }
+
+    /* IPA uses cur as the level that produced the luma it is about to measure.
+     * The current frame already ran with the previous level; the next cycle sees this one. */
+    isp->sensor.ir_led_brightness.cur = (uint32_t)brightness;
+    if (update_ir_state) {
+        isp->sensor.ir_led_on = brightness > br_min;
+    }
+    ESP_LOGD(TAG, "LED brightness=%" PRIi32, brightness);
+    return ESP_OK;
+}
+#endif
+
+#if CONFIG_ESP_VIDEO_ENABLE_LED_SUPPORT && CONFIG_ESP_VIDEO_ENABLE_IRCUT_SUPPORT
+/* IR LED works together with IR-CUT; called from config_ir_cut() when IR-CUT switches or updates. */
+static void config_ir_led(esp_video_isp_t *isp, uint32_t brightness)
+{
+    set_led_brightness(isp, (int32_t)brightness, true);
 }
 #endif
 
 #if ISP_PIPELINE_CONTROL_WL_LED
 static void config_wl_led(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
 {
-    struct v4l2_ext_controls controls;
-    struct v4l2_ext_control control[1];
     uint32_t percent;
+    int32_t br_min;
+    int32_t br_max;
+    int32_t brightness;
 
     if (!(metadata->flags & IPA_METADATA_FLAGS_WL) || !isp->sensor_attr.ir_led) {
         return;
@@ -976,16 +995,11 @@ static void config_wl_led(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
 
     /* IPA gives the white light brightness in percent, the LED reports its own range */
     percent = MIN(metadata->wl.brightness, 100);
-    memset(&controls, 0, sizeof(controls));
-    memset(&control, 0, sizeof(control));
-    controls.count = 1;
-    controls.controls = control;
-    control[0].id = V4L2_CID_IR_LED_BRIGHTNESS;
-    control[0].value = isp->ir_led_min + (int32_t)((percent * (uint32_t)(isp->ir_led_max - isp->ir_led_min) + 50) / 100);
-    if (ioctl(isp->cam_fd, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
-        ESP_LOGE(TAG, "failed to set white light LED");
-    } else {
-        ESP_LOGD(TAG, "white light LED set to %" PRIu32 "%%, brightness %" PRIi32, percent, control[0].value);
+    br_min = (int32_t)isp->sensor.ir_led_brightness.min;
+    br_max = (int32_t)isp->sensor.ir_led_brightness.max;
+    brightness = br_min + (int32_t)((percent * (uint32_t)(br_max - br_min) + 50) / 100);
+    if (set_led_brightness(isp, brightness, false) == ESP_OK) {
+        ESP_LOGD(TAG, "white light LED set to %" PRIu32 "%%, brightness %" PRIi32, percent, brightness);
     }
 }
 #endif
@@ -1011,8 +1025,10 @@ static void config_ir_cut(esp_video_isp_t *isp, esp_ipa_metadata_t *metadata)
 
 #if CONFIG_ESP_VIDEO_ENABLE_LED_SUPPORT
             /* IR-CUT is an electromagnetic device and its switching time cannot be
-             * controlled, so the IR LED is switched independently of the IR-CUT. */
-            config_ir_led(isp, night);
+             * controlled, so the IR LED is switched independently of the IR-CUT.
+             * Day mode always writes the minimum level so stale ir_brightness in
+             * reused metadata cannot keep the IR LED on. */
+            config_ir_led(isp, night ? metadata->ir_brightness : isp->sensor.ir_led_brightness.min);
 #endif
         }
     }
@@ -1490,8 +1506,9 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
     ret = ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl);
     if (ret == 0) {
         isp->sensor_attr.ir_led = 1;
-        isp->ir_led_min = (int32_t)qctrl.minimum;
-        isp->ir_led_max = (int32_t)qctrl.maximum;
+        isp->sensor.ir_led_brightness.min = (qctrl.minimum > 0) ? (uint32_t)qctrl.minimum : 0;
+        isp->sensor.ir_led_brightness.max = (qctrl.maximum > 0) ? (uint32_t)qctrl.maximum : 0;
+        isp->sensor.ir_led_brightness.step = (uint32_t)qctrl.step;
 
         controls.ctrl_class = V4L2_CID_USER_CLASS;
         controls.count      = 1;
@@ -1500,15 +1517,19 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         control[0].value    = 0;
         ret = ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls);
         ESP_GOTO_ON_FALSE(ret == 0, ESP_ERR_NOT_SUPPORTED, fail_0, TAG, "failed to get IR LED brightness");
-        isp->sensor.ir_led_on = control[0].value > isp->ir_led_min;
+        isp->sensor.ir_led_brightness.cur = (control[0].value > 0) ? (uint32_t)control[0].value : 0;
+        isp->sensor.ir_led_on = control[0].value > (int32_t)isp->sensor.ir_led_brightness.min;
 
         ESP_LOGD(TAG, "IR LED brightness:");
-        ESP_LOGD(TAG, "  min: %"PRIi64, qctrl.minimum);
-        ESP_LOGD(TAG, "  max: %"PRIi64, qctrl.maximum);
-        ESP_LOGD(TAG, "  current: %"PRIi32" on=%d", control[0].value, isp->sensor.ir_led_on);
+        ESP_LOGD(TAG, "  min: %" PRIu32, isp->sensor.ir_led_brightness.min);
+        ESP_LOGD(TAG, "  max: %" PRIu32, isp->sensor.ir_led_brightness.max);
+        ESP_LOGD(TAG, "  step: %" PRIu32, isp->sensor.ir_led_brightness.step);
+        ESP_LOGD(TAG, "  current: %" PRIu32 " on=%d", isp->sensor.ir_led_brightness.cur, isp->sensor.ir_led_on);
     } else {
         ESP_LOGD(TAG, "V4L2_CID_IR_LED_BRIGHTNESS is not supported");
+        isp->sensor_attr.ir_led = 0;
         isp->sensor.ir_led_on = false;
+        memset(&isp->sensor.ir_led_brightness, 0, sizeof(isp->sensor.ir_led_brightness));
     }
 #endif
 
@@ -1539,6 +1560,7 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         isp->focus_info.max_pos = qctrl.maximum;
         isp->focus_info.step_pos = qctrl.step;
         isp->focus_info.cur_pos = control[0].value;
+        isp->focus_info.mode = 0;
 
         ESP_LOGD(TAG, "AF absolute position code:");
         ESP_LOGD(TAG, "  min:     %"PRIi64, qctrl.minimum);
@@ -1553,6 +1575,7 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
     if (ret == 0) {
         isp->focus_info.period_in_us = motor_format.step_period.period_in_us;
         isp->focus_info.codes_per_step = motor_format.step_period.codes_per_step;
+        isp->focus_info.mode = motor_format.mode;
     } else if (isp->sensor_attr.focus) {
         ESP_LOGW(TAG, "VIDIOC_G_MOTOR_FMT is not supported");
     } else {
@@ -1569,6 +1592,7 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
         isp->focus_info.cur_pos = 0;
         isp->focus_info.codes_per_step = 1;
         isp->focus_info.period_in_us = 1000;
+        isp->focus_info.mode = 0;
     }
 #endif
 #elif CONFIG_ESP_IPA_AF_ALGORITHM
@@ -1580,6 +1604,7 @@ static esp_err_t config_cam_sensor(int fd, esp_video_isp_t *isp, bool apply_defa
     isp->focus_info.cur_pos = 0;
     isp->focus_info.codes_per_step = 1;
     isp->focus_info.period_in_us = 1000;
+    isp->focus_info.mode = 0;
 #endif
 
     memset(&format, 0, sizeof(struct v4l2_format));

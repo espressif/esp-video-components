@@ -47,8 +47,6 @@ target_link_libraries(${COMPONENT_LIB} PRIVATE prebuilt)
 # (espressif__esp_ipa) for registry consumers.
 target_link_libraries(prebuilt INTERFACE ${COMPONENT_LIB})
 
-set_property(TARGET prebuilt APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-Wl,--wrap=esp_ipa_detect_get_array")
-
 if(CONFIG_ESP_IPA_DETECT_METHOD_DYNAMIC_LINK)
     if(CONFIG_ESP_IPA_IAN_ALGORITHM)
         target_link_libraries(${COMPONENT_LIB} INTERFACE "-u __esp_ipa_detect_fn_esp_ipa_ian")

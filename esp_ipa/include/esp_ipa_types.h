@@ -180,8 +180,9 @@ typedef struct esp_ipa_sensor_focus {
     uint32_t step_pos;                          /*!< Step focus position */
 
     int64_t start_time;                         /*!< Absolute time of focus starts moving */
-    uint16_t period_in_us;                      /*!< Period in microseconds per code */
-    uint16_t codes_per_step;                    /*!< Codes number per step */
+    uint16_t period_in_us;                      /*!< Step period in microseconds */
+    uint16_t codes_per_step;                    /*!< Codes number per step. Used by linear slope control */
+    uint8_t mode;                               /*!< Motor mode. 0x2: linear slope, move time scales with distance. 0x3: dual level, one step period per move */
 } esp_ipa_sensor_focus_t;
 
 /**
@@ -211,6 +212,17 @@ typedef struct esp_ipa_sensor {
     uint32_t cur_saturation;                /*!< Current saturation, used to restore after leaving IR mode */
 
     bool ir_led_on;                            /*!< Caller-supplied IR LED state. true: LED is on */
+
+    /**
+     * IR LED brightness in sensor units.
+     * step 0 means the step size is uneven and the current level is kept.
+     */
+    struct {
+        uint32_t max;                       /*!< Maximum IR LED brightness */
+        uint32_t min;                       /*!< Minimum IR LED brightness */
+        uint32_t step;                      /*!< IR LED brightness step */
+        uint32_t cur;                       /*!< Current IR LED brightness */
+    } ir_led_brightness;                    /*!< IR LED brightness */
 } esp_ipa_sensor_t;
 
 /**
@@ -472,6 +484,9 @@ typedef struct esp_ipa_metadata {
     esp_ipa_dpc_t dpc;                      /*!< DPC dynamic correction parameters */
 
     bool ir_enable;                         /*!< true: IR mode on; false: normal mode */
+    uint32_t ir_brightness;                 /*!< IR lamp level in sensor ir_led_brightness units.
+                                                 Valid only when ir_enable is true.
+                                                 Published together with ir_enable when IPA_METADATA_FLAGS_IR is set */
 
     esp_ipa_wl_t wl;                        /*!< White light parameters */
 } esp_ipa_metadata_t;
@@ -1240,10 +1255,37 @@ typedef struct esp_ipa_ir_lsc {
 } esp_ipa_ir_lsc_t;
 
 /**
+ * @brief IR LED brightness control.
+ *
+ * NULL in `esp_ipa_ir_model0_config_t`, or `enable` false, leaves the LED at
+ * the sensor maximum and does not adjust brightness. `start` 0
+ * also publishes the sensor maximum.
+ *
+ * `luma_env` is read while adjusting the IR LED. An omitted JSON key is
+ * `env.luma.org_avg`. The variable must be real-time data from the current
+ * frame. Do not point it at an algorithm output that has phase delay.
+ * IAN publishes `env.luma.org_avg` from this frame's AE statistics, gain and
+ * exposure. `env.luma.avg` is that value after the `speed_param` FIR, so it
+ * lags the current frame.
+ */
+typedef struct esp_ipa_ir_brightness_adjust {
+    bool enable;                                /*!< Apply this brightness configuration. Omitted JSON key is false */
+    uint32_t start;                             /*!< IR LED brightness written when night starts. Omitted JSON key is 50 */
+    uint32_t factor_threshold;                  /*!< Used only while brightness control is enabled. Apply night_ir_factor when current IR LED brightness is greater, and skip it otherwise. Omitted or disabled control always applies the factor. Omitted JSON key is 40 */
+    float ratio_step_min;                       /*!< Minimum |brightness ratio - 1| that changes the IR LED. Omitted JSON key is 0.1 */
+    uint32_t min_limited;                       /*!< Lowest IR LED brightness this product publishes. Hardware min above this disables adjustment. 0 disables adjustment. Omitted JSON key is 5 */
+    uint32_t step_min_count;                    /*!< Minimum (max - min) / step before brightness adjustment is allowed. Omitted JSON key is 5 */
+    const char *luma_env;                       /*!< Real-time environment luma. Omitted JSON key is env.luma.org_avg. Do not use a phase-delayed output such as env.luma.avg. Missing variable means this frame has no luma */
+} esp_ipa_ir_brightness_adjust_t;
+
+/**
  * @brief IR model 0 configuration.
  *
  * Day compares environment luma with day_luma_threshold.
- * Night multiplies luma by night_ir_factor, then compares with night_luma_threshold.
+ * Night multiplies luma by night_ir_factor when brightness control is omitted
+ * or disabled. When it is enabled, the factor is applied only while the IR LED
+ * brightness is greater than factor_threshold. The result is compared with
+ * night_luma_threshold.
  */
 typedef struct esp_ipa_ir_model0_config {
     const char *luma_env;                       /*!< Environment luma variable. Missing variable means this frame has no luma */
@@ -1252,7 +1294,7 @@ typedef struct esp_ipa_ir_model0_config {
     uint32_t day_switch_night_time_us;          /*!< Wait after night color, saturation and IR-CUT are published, before night-leave timing starts, microseconds */
     uint32_t day_keep_time_us;                  /*!< Dark must hold this long before leaving day, microseconds */
 
-    float night_ir_factor;                      /*!< Multiply environment luma at night */
+    float night_ir_factor;                      /*!< Multiply environment luma at night. Applied when brightness control is omitted or disabled. When enabled, applied only while IR LED brightness is greater than factor_threshold */
     float night_luma_threshold;                 /*!< Night environment luma threshold; bright when luma is greater */
     uint32_t night_switch_day_time_us;          /*!< Transition time from night to day, microseconds */
     uint32_t night_keep_time_us;                /*!< Bright must hold this long before leaving night, microseconds */
@@ -1261,6 +1303,8 @@ typedef struct esp_ipa_ir_model0_config {
     esp_ipa_ccm_t night_ccm;                    /*!< CCM written when the switch to night starts */
     float night_red_gain;                       /*!< Red gain written when the switch to night starts */
     float night_blue_gain;                      /*!< Blue gain written when the switch to night starts */
+
+    const esp_ipa_ir_brightness_adjust_t *ba;   /*!< IR LED brightness. NULL disables brightness control */
 
     const esp_ipa_denoising_bf_t *night_bf;     /*!< Night Bayer filter. NULL keeps ADN */
     const esp_ipa_demosaic_t *night_demosaic;   /*!< Night demosaic. NULL keeps ADN */
@@ -1335,10 +1379,14 @@ typedef struct esp_ipa_ops {
     esp_err_t (*init)(struct esp_ipa *ipa, const esp_ipa_sensor_t *sensor, esp_ipa_metadata_t *metadata);
 
     /**
-     * @brief Run IPA calculation function once to generate metadata, the metadata will
-     *        be written into ISP or sensor. If the IPA just only has an initialization
-     *        function and doesn't need a dynamical calculation function, the "process"
-     *        can be set to be NULL.
+     * @brief Run IPA calculation once.
+     *
+     *        `stats` comes from esp_video (latest ISP statistics). This function fills
+     *        `metadata`; esp_video applies that metadata to the ISP and the sensor.
+     *        IPA does not program ISP or sensor registers itself.
+     *
+     *        If the IPA only initializes and needs no per-frame calculation, `process`
+     *        may be NULL.
      */
     void (*process)(struct esp_ipa *ipa, const esp_ipa_stats_t *stats, const esp_ipa_sensor_t *sensor, esp_ipa_metadata_t *metadata);
 
@@ -1352,6 +1400,19 @@ typedef struct esp_ipa_ops {
      * @return ESP_OK on success, otherwise an error code
      */
     esp_err_t (*ioctl)(struct esp_ipa *ipa, uint32_t cmd, void *data);
+
+    /**
+     * @brief Request IPA command, this is used to communicate with IPA algorithm modules.
+     *
+     * @param ipa IPA pointer
+     * @param sensor Sensor pointer
+     * @param metadata Metadata pointer
+     * @param req Request ID
+     * @param data Request data
+     *
+     * @return ESP_OK on success, otherwise an error code
+     */
+    esp_err_t (*request)(struct esp_ipa *ipa, const esp_ipa_sensor_t *sensor, esp_ipa_metadata_t *metadata, uint32_t req, void *data);
 
     /**
      * @brief Write this module's computed state into @p state.

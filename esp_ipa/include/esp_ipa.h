@@ -92,8 +92,9 @@ esp_err_t esp_ipa_pipeline_init(esp_ipa_pipeline_handle_t handle, const esp_ipa_
 
 /**
  * @brief Put image statistics and sensor information into the image process algorithm
- *        pipeline and process it. The image process algorithm pipeline will calculate
- *        the meta data used to reconfigure ISP to improve image quality.
+ *        pipeline and process it. The caller (esp_video) supplies `stats` and applies
+ *        the returned `metadata` to the ISP and the sensor. IPA does not program those
+ *        registers itself.
  *
  * @note The caller must keep feeding real-time ISP statistics on every process cycle.
  *       Metadata may update ISP statistics parameters (for example region or range)

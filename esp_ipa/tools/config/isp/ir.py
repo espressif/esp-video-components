@@ -181,6 +181,45 @@ def _night_lsc_c(name, lsc):
     return text, f'&s_ipa_ir_{name}_night_lsc'
 
 
+def _opt(obj, attr, default):
+    if not hasattr(obj, attr) or getattr(obj, attr) is None:
+        return default
+    return getattr(obj, attr)
+
+
+def _c_string_or_null(value):
+    if value is None or value == 'NULL':
+        return 'NULL'
+    return f'"{value}"'
+
+
+def _brightness_c(name, brightness):
+    if brightness is None:
+        return '', 'NULL'
+
+    # A missing key is the current-frame environment luma. JSON null and the
+    # string "NULL" stay C NULL. env.luma.avg is an FIR of earlier frames and
+    # lags this frame, so it is not the default.
+    if hasattr(brightness, 'luma_env'):
+        luma_env = brightness.luma_env
+    else:
+        luma_env = 'env.luma.org_avg'
+
+    enable = 'true' if _opt(brightness, 'enable', False) else 'false'
+    text = f'''
+            static const esp_ipa_ir_brightness_adjust_t s_ipa_ir_{name}_brightness = {{
+                .enable = {enable},
+                .start = {int(_opt(brightness, 'start', 50))},
+                .factor_threshold = {int(_opt(brightness, 'factor_threshold', 40))},
+                .ratio_step_min = {_opt(brightness, 'ratio_step_min', 0.1)},
+                .min_limited = {int(_opt(brightness, 'min_limited', 5))},
+                .step_min_count = {int(_opt(brightness, 'step_min_count', 5))},
+                .luma_env = {_c_string_or_null(luma_env)}
+            }};
+            '''
+    return text, f'&s_ipa_ir_{name}_brightness'
+
+
 class ipa_unit_ir_c(ipa_unit_c):
     def __init__(self, obj, name, unit_type, sensor=None):
         self.sensor = sensor
@@ -253,8 +292,9 @@ class ipa_unit_ir_c(ipa_unit_c):
         enable_log = 'true' if param.enable_log else 'false'
         image_code, image_rhs = _night_isp_c(name, param)
         lsc_code, lsc_rhs = _night_lsc_c(name, getattr(param, 'night_lsc', None))
+        brightness_code, brightness_rhs = _brightness_c(name, getattr(param, 'brightness_adjust', None))
 
-        ir_code = image_code + lsc_code + cfmt_string(f'''
+        ir_code = image_code + lsc_code + brightness_code + cfmt_string(f'''
             static esp_ipa_ir_model0_config_t s_ipa_ir_{name}_model0_config = {{
                 .luma_env = {luma_env_rhs},
                 .day_luma_threshold = {param.day_luma_threshold},
@@ -281,6 +321,7 @@ class ipa_unit_ir_c(ipa_unit_c):
                 }},
                 .night_red_gain = {param.night_red_gain},
                 .night_blue_gain = {param.night_blue_gain},
+                .ba = {brightness_rhs},
                 .night_bf = {image_rhs['night_bf']},
                 .night_demosaic = {image_rhs['night_demosaic']},
                 .night_sharpen = {image_rhs['night_sharpen']},
