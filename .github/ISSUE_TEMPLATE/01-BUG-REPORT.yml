@@ -1,0 +1,200 @@
+# Repository-specific override of the Espressif organization issue form.
+# Keep Bug, Feature, Support, and config.yml together: repository forms replace
+# the organization defaults for this repository.
+name: "🐛 Camera / Video Bug Report"
+description: "Report a camera sensor, ISP, V4L2, encoder, or UVC defect."
+labels: ["type:bug"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide the hardware and software environment needed to reproduce the problem.
+        For fields that do not apply (for example, a build-only error), enter **N/A**
+        instead of guessing. Do not paste credentials or private keys.
+        Please check the [supported sensors and SoCs](https://github.com/espressif/esp-video-components/tree/master/esp_cam_sensor)
+        and the [camera sensor support policy](https://github.com/espressif/esp-video-components/blob/master/esp_cam_sensor/SUPPORT_POLICY.md).
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "Checklist"
+      options:
+        - label: "I searched existing issues for duplicates."
+          required: true
+        - label: "I checked the documentation and my configuration."
+          required: true
+        - label: "I tested against the newest applicable release or commit."
+          required: true
+
+  - type: dropdown
+    id: bug-frequency
+    attributes:
+      label: "How often does this issue occur?"
+      options:
+        - "Always"
+        - "Often"
+        - "Rarely"
+        - "Only once"
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: "Expected behavior"
+      description: "Describe the expected capture, encoding, streaming, or image behavior."
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: "Actual behavior"
+      description: "Describe the observed behavior. Attach screenshots or sample frames where relevant."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: "Steps to reproduce"
+      description: "Provide the smallest example or steps, including menuconfig settings and V4L2 commands where applicable."
+      placeholder: |
+        1. Start from example ... at commit ...
+        2. Set ... in sdkconfig/menuconfig
+        3. Run ... / call VIDIOC_S_FMT ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: "### Hardware and software environment"
+
+  - type: input
+    id: soc-model
+    attributes:
+      label: "Target SoC / development board"
+      description: "Include the chip and board (e.g., ESP32-P4-Function-EV-Board). Use N/A for host-only issues."
+      placeholder: "ESP32-P4 / ESP32-P4-Function-EV-Board"
+    validations:
+      required: true
+
+  - type: input
+    id: silicon-revision
+    attributes:
+      label: "SoC silicon revision"
+      description: "Important for ESP32-P4 ISP capabilities. Check the boot log or esptool; use N/A or unknown only if necessary."
+      placeholder: "ESP32-P4 ECO 1.0 / ECO 3.0 (chip rev v1.x / v3.x)"
+    validations:
+      required: true
+
+  - type: input
+    id: esp-idf-version
+    attributes:
+      label: "ESP-IDF version and commit SHA"
+      description: "Provide the exact Git tag and commit, especially when using release branches with extra commits."
+      placeholder: "v5.5.5-609-gbe8aead3d6b (full git SHA if available)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: component-versions
+    attributes:
+      label: "Component versions"
+      description: "List the versions or Git SHAs of every relevant component. Use N/A for unused components."
+      placeholder: |
+        esp_video: ...
+        esp_cam_sensor: ...
+        esp_ipa: ...
+        esp_sccb_intf: ...
+        usb_host_uvc / esp_h264 / other: ...
+    validations:
+      required: true
+
+  - type: input
+    id: sensor-module
+    attributes:
+      label: "Camera sensor / module / lens"
+      description: "Include sensor model, module vendor or revision, and lens when relevant. Use N/A for non-camera defects."
+      placeholder: "OV5647 / Raspberry Pi Camera v1.3 / module and lens details"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: camera-interface
+    attributes:
+      label: "Camera / video interfaces in use"
+      description: "Select all relevant paths."
+      multiple: true
+      options:
+        - "MIPI-CSI"
+        - "DVP"
+        - "USB UVC host"
+        - "USB UVC device"
+        - "ISP / PPA / encoder only"
+        - "Other / N/A"
+    validations:
+      required: true
+
+  - type: input
+    id: link-configuration
+    attributes:
+      label: "Camera link configuration"
+      description: "If relevant, include CSI lane count, XCLK/MCLK, SCCB/I2C address, reset/pwdn pins, or USB mode."
+      placeholder: "MIPI 2-lane, XCLK 24 MHz, SCCB 0x36, USB isochronous"
+    validations:
+      required: false
+
+  - type: textarea
+    id: stream-configuration
+    attributes:
+      label: "Sensor format and stream configuration"
+      description: "Specify source/output pixel formats, Bayer order, resolution, FPS, and processing path; N/A for unrelated issues."
+      placeholder: |
+        Sensor: RAW10 BGGR / 1920x1080 @ 30 fps
+        V4L2 capture: YUV420 / UYVY / JPEG / H.264
+        Pipeline: Sensor -> MIPI-CSI -> ISP -> PPA -> H.264 -> UVC
+        VIDIOC_S_FMT / VIDIOC_S_SENSOR_FMT: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: isp-ipa-configuration
+    attributes:
+      label: "ISP / IPA configuration (if applicable)"
+      description: "Include whether the ISP Pipeline Controller is enabled, tuning JSON path/version, exposure/AGC/AWB settings, and IR-CUT or illumination details."
+      placeholder: |
+        CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+        IPA JSON: esp_cam_sensor/sensors/.../cfg/...
+        AGC/AWB/AE/IR-CUT settings: ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: error-logs
+    attributes:
+      label: "Error logs or terminal output"
+      description: "Attach a complete relevant log, including panic/backtrace where applicable. Remove secrets."
+      placeholder: "Paste a minimal log or backtrace here..."
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: host-environment
+    attributes:
+      label: "Host build / test environment (if relevant)"
+      description: "For compilation or USB host issues: OS version, architecture, toolchain, shell, host application."
+      placeholder: "Ubuntu 24.04 x86_64, ESP-IDF toolchain ..., ffplay ..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: "Additional context / minimal reproduction"
+      description: "Link a minimal repository, sample image/video, sdkconfig, or relevant upstream issue/commit."
+    validations:
+      required: false
