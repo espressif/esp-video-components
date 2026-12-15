@@ -22,7 +22,6 @@ extern "C" {
 #define LSC_S32_CODES_PER_STEP (0x04)
 #define LSC_TSRC (0x3)
 #define LSC_SET_CODE(pos) ((pos << 4) | (LSC_S32 << 2) | LSC_MCLK)
-#define DLC_SET_CODE(pos) ((pos << 4))
 
 static const dw9714_data_type_t lsc_mode_mclk01_src03_init_list[] = {
     {.val = PROT_OFF},

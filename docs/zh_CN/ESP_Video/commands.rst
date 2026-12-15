@@ -72,8 +72,8 @@ V4L2 命令
      - 采集帧间隔；H.264 设备可用于配置/查询 FPS（开流后也可设置）
    * - ``VIDIOC_S_SENSOR_FMT``/``VIDIOC_G_SENSOR_FMT``/``VIDIOC_ENUM_SENSOR_FMT``
      - 相机传感器输出格式：设置/获取/枚举
-   * - ``VIDIOC_S_MOTOR_FMT``/``VIDIOC_G_MOTOR_FMT``
-     - 自动对焦电机（需使能电机控制器）
+   * - ``VIDIOC_G_MOTOR_FMT``
+     - 自动对焦电机（需使能电机控制器）。读取 detect 时按 Kconfig 发布的格式。``VIDIOC_S_MOTOR_FMT`` 仍保留定义，但不支持设置（``ESRCH``）
    * - ``VIDIOC_SET_OWNER``
      - 增减设备引用计数
    * - ``VIDIOC_S_DQBUF_TIMEOUT``/``VIDIOC_G_DQBUF_TIMEOUT``
@@ -1182,12 +1182,14 @@ M2M 编解码设备须分别对 OUTPUT 与 CAPTURE 调用本命令。USB UVC 在
         close(fd);
     }
 
-设置/获取自动对焦电机格式
-^^^^^^^^^^^^^^^^^^^^^^^^^
+获取自动对焦电机格式
+^^^^^^^^^^^^^^^^^^^^
 
-- 命令（请求代码）：``VIDIOC_S_MOTOR_FMT``/``VIDIOC_G_MOTOR_FMT``
+- 命令（请求代码）：``VIDIOC_G_MOTOR_FMT``
 - 命令参数：``esp_cam_motor_format_t``
 - 适用范围：相机电机控制器已使能 (``CONFIG_ESP_VIDEO_ENABLE_CAMERA_MOTOR_CONTROLLER``)
+
+menuconfig 选定本固件的唯一电机格式，``detect()`` 只应用一次。IPA 读取该格式，不会自行更换。``VIDIOC_G_MOTOR_FMT`` 读取已发布格式。``VIDIOC_S_MOTOR_FMT`` 为兼容保留定义，但不支持设置：返回 ``-1``，``errno`` 为 ``ESRCH``。要更换格式须改 menuconfig 后重新编译。
 
 **主要字段**：
 
@@ -1216,15 +1218,13 @@ M2M 编解码设备须分别对 OUTPUT 与 CAPTURE 调用本命令。USB UVC 在
 
 .. code-block:: c
 
-    void example_set_get_motor_format(void)
+    void example_get_motor_format(void)
     {
         int fd = open("/dev/video0", O_RDWR);
         esp_cam_motor_format_t format = {0};
 
         ioctl(fd, VIDIOC_G_MOTOR_FMT, &format);
-        printf("Motor format: %s\n", format.name);
-
-        ioctl(fd, VIDIOC_S_MOTOR_FMT, &format);
+        printf("Motor format: %s mode=%d\n", format.name, format.mode);
 
         close(fd);
     }

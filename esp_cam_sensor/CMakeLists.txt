@@ -273,6 +273,12 @@ if(CONFIG_CAM_MOTOR_DW9714)
     list(APPEND priv_include_dirs "motors/dw9714/private_include")
 endif()
 
+if(CONFIG_CAM_MOTOR_FP5510)
+    list(APPEND srcs "motors/fp5510/fp5510.c")
+    list(APPEND include_dirs "motors/fp5510/include")
+    list(APPEND priv_include_dirs "motors/fp5510/private_include")
+endif()
+
 if(CONFIG_CAM_IRCUT_AP1511B)
     list(APPEND srcs "ircuts/ap1511b/ap1511b.c")
     list(APPEND include_dirs "ircuts/ap1511b/include")
@@ -502,6 +508,10 @@ if(CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_DYNAMIC_LINK)
 
     if(CONFIG_CAM_MOTOR_DW9714_AUTO_DETECT)
         target_link_libraries(${COMPONENT_LIB} INTERFACE "-u dw9714_detect")
+    endif()
+
+    if(CONFIG_CAM_MOTOR_FP5510_AUTO_DETECT)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-u fp5510_detect")
     endif()
 
     if(CONFIG_CAMERA_PIVARIETY_AUTO_DETECT_MIPI_INTERFACE_SENSOR OR CONFIG_CAMERA_PIVARIETY_AUTO_DETECT_DVP_INTERFACE_SENSOR)

@@ -12,6 +12,11 @@
 - Added color format conversion support to the ESP32-S3 DVP driver
 - Added support for MAT130A DVP YUV sensor driver.
 - Added SLS (Spectral Light Sensor) framework with AS7341 and TCS3448 drivers for spectral and on-chip 50/60 Hz flicker sampling, plus gain and integration-time control.
+- Added FP5510 VCM Motor driver. `detect()` applies the Kconfig format once, stores a device-owned copy, writes the builtin default position before publishing, and serializes that write, focus reads/writes, and standby with a per-device mutex. A failed detect-time write restores write protection (or marks state unknown), and a new detect writes the builtin default position (0) after waiting 12 ms even when no PS GPIO is configured.
+- Fixed DW9714 VCM Motor driver. `detect()` applies the Kconfig format once, stores a device-owned copy, writes the builtin default position before publishing, and serializes that write, focus reads/writes, and standby with a per-device mutex. A failed detect-time write restores write protection (or marks state unknown). The driver waits a full 12 ms after releasing the power pin or after VDD power-on when no shutdown GPIO is configured, preserves LSC slope bits in soft standby, and uses `memcpy` for packed V4L2 focus values.
+- Rejected runtime VCM format changes for FP5510 and DW9714. Format is selected in menuconfig and applied once in `detect()`. With a valid device handle, `esp_cam_motor_set_format()` returns `ESP_ERR_NOT_SUPPORTED` whether or not a capture stream is running, including write-back of the format just read and `NULL` to reload the Kconfig default. Legacy DW9714 apps that used only a fixed mode must pick that format in menuconfig, rebuild, delete those set calls from init, and use `esp_cam_motor_get_format()` when the current format must be confirmed
+- Fixed the 'af' parameter error in `os04c10_default.json`
+- Added a default AF profile for SC2337P with a 400×400 statistics window.
 
 ## 2.7.0
 

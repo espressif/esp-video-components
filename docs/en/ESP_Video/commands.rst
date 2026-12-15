@@ -72,8 +72,8 @@ The request codes implemented at present are as follows. By default, only the st
      - Capture frame interval; an H.264 device can use this command to configure or query the frame rate (it can also be set after streaming has started)
    * - ``VIDIOC_S_SENSOR_FMT``/``VIDIOC_G_SENSOR_FMT``/``VIDIOC_ENUM_SENSOR_FMT``
      - Camera sensor output format: set/get/enumerate
-   * - ``VIDIOC_S_MOTOR_FMT``/``VIDIOC_G_MOTOR_FMT``
-     - Auto-Focus motor (the motor controller must be enabled)
+   * - ``VIDIOC_G_MOTOR_FMT``
+     - Auto-focus motor (the motor controller must be enabled). Reads the format published at detect (Kconfig). ``VIDIOC_S_MOTOR_FMT`` remains defined but is not supported (``ESRCH``)
    * - ``VIDIOC_SET_OWNER``
      - Increase or decrease the device reference count
    * - ``VIDIOC_S_DQBUF_TIMEOUT``/``VIDIOC_G_DQBUF_TIMEOUT``
@@ -1182,12 +1182,14 @@ to query the V4L2 output formats supported by the device in the current sensor m
         close(fd);
     }
 
-Set/Get Auto-Focus Motor Format
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Get Auto-Focus Motor Format
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-- Command (request code): ``VIDIOC_S_MOTOR_FMT``/``VIDIOC_G_MOTOR_FMT``
+- Command (request code): ``VIDIOC_G_MOTOR_FMT``
 - Command parameter: ``esp_cam_motor_format_t``
 - Applicable scope: the camera motor controller is enabled (``CONFIG_ESP_VIDEO_ENABLE_CAMERA_MOTOR_CONTROLLER``)
+
+Menuconfig selects the only motor format for the firmware; ``detect()`` applies it once. IPA reads that format and does not switch it. ``VIDIOC_G_MOTOR_FMT`` reads the published format. ``VIDIOC_S_MOTOR_FMT`` is kept for ABI compatibility but is not supported: it returns ``-1`` and sets ``errno`` to ``ESRCH``. Rebuild with another menuconfig choice to change the format.
 
 **Main Fields**:
 
@@ -1216,15 +1218,13 @@ Set/Get Auto-Focus Motor Format
 
 .. code-block:: c
 
-    void example_set_get_motor_format(void)
+    void example_get_motor_format(void)
     {
         int fd = open("/dev/video0", O_RDWR);
         esp_cam_motor_format_t format = {0};
 
         ioctl(fd, VIDIOC_G_MOTOR_FMT, &format);
-        printf("Motor format: %s\n", format.name);
-
-        ioctl(fd, VIDIOC_S_MOTOR_FMT, &format);
+        printf("Motor format: %s mode=%d\n", format.name, format.mode);
 
         close(fd);
     }

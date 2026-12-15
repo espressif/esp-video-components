@@ -78,8 +78,8 @@ Please note that this class only supports "p_u8" and "size" fields of v4l2_ext_c
 | VIDIOC_G_SENSOR_FMT | pointer of "esp_cam_sensor_format_t" | Get sensor output format |
 | VIDIOC_ENUM_SENSOR_FMT | pointer of "struct v4l2_sensor_format_enum" | Enumerate sensor output formats |
 | VIDIOC_SET_OWNER | pointer of "int" | Increase video device reference when input value is not equal to 0 or decrease video device reference when input value is equal to 0  |
-| VIDIOC_S_MOTOR_FMT | pointer of "esp_cam_motor_format_t" | Set motor motion format |
-| VIDIOC_G_MOTOR_FMT | pointer of "esp_cam_motor_format_t" | Get motor motion format |
+| VIDIOC_G_MOTOR_FMT | pointer of "esp_cam_motor_format_t" | Get motor motion format published at detect (Kconfig) |
+| VIDIOC_S_MOTOR_FMT | pointer of "esp_cam_motor_format_t" | Not supported (ABI stub). Format is selected in Kconfig and applied once in detect(); returns ESRCH |
 | VIDIOC_S_DQBUF_TIMEOUT | pointer of "struct timeval" | Set dequeue buffer timeout value |
 | VIDIOC_G_DQBUF_TIMEOUT | pointer of "struct timeval" | Get dequeue buffer timeout value |
 

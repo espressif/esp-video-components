@@ -44,3 +44,9 @@
 
 - 增加 :doc:`ESP Video FAQ <FAQ/index>` 章节，整理并汇总 ESP Video 开发过程中常见问题及解答。
 - 修复 esp_sccb_intf 组件中部分 API 的参数说明。
+
+版本 0.4.4 (2026-12-11)
+^^^^^^^^^^^^^^^^^^^^^^^
+
+- 修复 ESP Video 中 ISP 管道中电机格式模式设置的错误。
+- 说明 VCM 电机格式由 Kconfig 选定并在 ``detect()`` 中应用一次；``VIDIOC_S_MOTOR_FMT`` 不支持设置。

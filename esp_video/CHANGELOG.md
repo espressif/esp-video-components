@@ -1,7 +1,7 @@
 ## Unreleased
 
-- Fixed the ISP pipeline to pass `motor_format.mode` to `esp_ipa_sensor_focus_t::mode` when `VIDIOC_G_MOTOR_FMT` succeeds and preserve it across focus moves, using `0` only for unknown formats or when no motor is present
-
+- ISP pipeline copies the VCM mode from `VIDIOC_G_MOTOR_FMT` into IPA focus info so AF can time DLC and LSC differently
+- Rejected `VIDIOC_S_MOTOR_FMT` whether the capture stream is stopped or started: with a motor controller and valid arguments the ioctl returns `-1` and sets `errno` to `ESRCH`. Affects legacy DW9714 apps that kept a fixed mode and only wrote back the format just read from `VIDIOC_G_MOTOR_FMT` (or relied on set during init). Upgrade: pick the needed format once in menuconfig, rebuild, remove `VIDIOC_S_MOTOR_FMT` (including same-format write-back), and keep `VIDIOC_G_MOTOR_FMT` when the current format must be confirmed
 - `examples/simple_video_server` requests YUV422 (UYVY, BT.709) only when the sensor outputs RAW8, RAW10, or RAW12. The ISP converts that RAW to UYVY before JPEG encoding, and the live stream uses the same frame. Sensors that already output YUV, RGB, or JPEG keep the current format
 - Moved the MIPI-CSI, DVP and SPI device interface tables and the video buffer bookkeeping into internal RAM. `esp_video_device_common_on_get_new_trans()` and `esp_video_device_common_on_trans_finished()` read those two objects while `CONFIG_CAM_CTLR_*_ISR_CACHE_SAFE` lets the callbacks run during a flash write. Only those two objects are covered. Frame buffers keep their requested memory
 - Updated the ISP pipeline to apply the IR brightness published by IPA. It filled `esp_ipa_sensor_t::ir_led_brightness` from `V4L2_CID_IR_LED_BRIGHTNESS` and wrote the LED only after the IR-CUT ioctl succeeded: night used `metadata.ir_brightness`, and day used the minimum brightness. `V4L2_CID_IR_LED_BRIGHTNESS` step comes from `esp_cam_led_dev_info_t::brightness_range_step`, and 0 is reported as 1

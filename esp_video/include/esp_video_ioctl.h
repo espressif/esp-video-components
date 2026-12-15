@@ -64,7 +64,18 @@ struct v4l2_sensor_format_enum {
 
 #define VIDIOC_SET_OWNER    _IOWR('V',  BASE_VIDIOC_PRIVATE + 3, int)
 
+/**
+ * @brief Set the camera motor working format (not supported).
+ *
+ * @note Kept for ABI compatibility. The format is selected in Kconfig and
+ *       applied once in detect(). This command returns -1 and sets @c errno to
+ *       @c ESRCH. Use VIDIOC_G_MOTOR_FMT to read the published format.
+ */
 #define VIDIOC_S_MOTOR_FMT  _IOWR('V',  BASE_VIDIOC_PRIVATE + 4, esp_cam_motor_format_t)
+
+/**
+ * @brief Get the camera motor working format published at detect().
+ */
 #define VIDIOC_G_MOTOR_FMT  _IOWR('V',  BASE_VIDIOC_PRIVATE + 5, esp_cam_motor_format_t)
 
 #define VIDIOC_S_DQBUF_TIMEOUT  _IOWR('V',  BASE_VIDIOC_PRIVATE + 6, struct timeval)

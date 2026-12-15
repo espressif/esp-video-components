@@ -136,11 +136,11 @@ IO 控制
 格式控制
 ^^^^^^^^
 
-相机自动对焦电机设备的格式信息包括：工作模式、步进信息、默认位置等信息。所有由初始化寄存器列表决定的信息均通过 ``esp_cam_motor_format_t`` 结构体来描述。通过设置和查询该结构体的信息，IPA 可以更加清楚地控制对焦电机完成对焦功能。
+相机自动对焦电机设备的格式信息包括：工作模式、步进信息、默认位置等信息。所有由初始化寄存器列表决定的信息均通过 ``esp_cam_motor_format_t`` 结构体来描述。menuconfig 选定本固件的唯一格式，``detect()`` 只应用一次。IPA 读取该格式，不会自行更换。
 
-- ``esp_cam_motor_query_formats()`` 用于查询支持的格式信息。
+- ``esp_cam_motor_query_formats()`` 用于查询支持的格式信息（只读）。
 - ``esp_cam_motor_get_format()`` 用于查询正在使用的格式信息。
-- ``esp_cam_motor_set_format()`` 用于设置使用的格式信息。
+- ``esp_cam_motor_set_format()`` 恒返回 ``ESP_ERR_NOT_SUPPORTED``。要更换格式须改 menuconfig 后重新编译。
 
 .. attention::
 
