@@ -117,3 +117,16 @@ Please note that this class only supports "p_u8" and "size" fields of v4l2_ext_c
 | V4L2_CID_USER_ESP_ISP_AWB | V4L2_CID_USER_CLASS | Array of uint8_t | Read/Write | ISP auto white balance statistics parameters |
 | V4L2_CID_USER_ESP_ISP_LSC | V4L2_CID_USER_CLASS | Array of uint8_t | Read/Write | ISP lens shading correction parameters |
 | V4L2_CID_USER_ESP_ISP_AF | V4L2_CID_USER_CLASS | Array of uint8_t | Read/Write | ISP auto focus(AF) parameters |
+| V4L2_CID_USER_ESP_ISP_DPC_STATIC | V4L2_CID_USER_CLASS | Array of uint8_t | Read/Write | Static dead-pixel coordinates. See [Static DPC](#static-dpc). |
+
+## Static DPC
+
+This control is available on ESP32-P4 v3.0 when the linked ESP-IDF provides the static DPC driver. The payload type is `esp_video_isp_dpc_static_t`.
+
+`V4L2_CID_USER_ESP_ISP_DPC_STATIC` reads and writes the static correction table.
+
+- Set `enable` to true and pass `static_cfg.dead_pixel_coords` with `static_cfg.dead_pixel_count` entries. Coordinates must be unique, sorted by `y` then `x`, and inside the input frame. The count is 0 to `ESP_ISP_DPC_MAX_DEAD_PIXELS`.
+- `VIDIOC_S_EXT_CTRLS` copies the coordinate array into the driver. The caller may free its own array after the call returns.
+- `VIDIOC_G_EXT_CTRLS` returns `dead_pixel_coords` pointing at that driver storage. The pointer remains valid until the ISP video device is destroyed; its contents are updated on subsequent static DPC sets.
+- Setting `enable` to false turns static correction off and keeps the stored coordinates.
+- If the ISP processor is already running, the driver applies the change immediately (and restores the previous configuration if applying fails). Static and dynamic DPC share one hardware block: the block stays on while either one is enabled. Turning dynamic correction off clears the hardware dynamic-enable bit before the block is enabled again.

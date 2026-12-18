@@ -5,6 +5,7 @@
  */
 
 #include <stdio.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <string.h>
 #include <fcntl.h>
@@ -265,6 +266,95 @@ TEST_CASE("V4L2 set/get DPC_DYNAMIC", "[video]")
     TEST_ESP_OK(ret);
 
     memset(&dpc_get, 0, sizeof(dpc_get));
+    ctrl[0].p_u8 = (uint8_t *)&dpc_get;
+    ret = ioctl(fd, VIDIOC_G_EXT_CTRLS, &ctrls);
+    TEST_ESP_OK(ret);
+    TEST_ASSERT_FALSE(dpc_get.enable);
+
+    close(fd);
+
+    TEST_ESP_OK(example_video_deinit());
+}
+
+TEST_CASE("V4L2 set/get DPC_STATIC", "[video]")
+{
+    int fd;
+    int ret;
+    struct v4l2_ext_controls ctrls;
+    struct v4l2_ext_control ctrl[1];
+    esp_video_isp_dpc_static_t dpc_set;
+    esp_video_isp_dpc_static_t dpc_get;
+    esp_isp_dpc_pixel_coord_t coords[] = {
+        { .x = 10, .y = 20 },
+        { .x = 30, .y = 40 },
+        { .x = 50, .y = 60 },
+    };
+
+    setUp();
+
+    TEST_ESP_OK(example_video_init());
+
+    fd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    memset(&dpc_set, 0, sizeof(dpc_set));
+    dpc_set.enable = true;
+    dpc_set.static_cfg.dead_pixel_coords = coords;
+    dpc_set.static_cfg.dead_pixel_count = sizeof(coords) / sizeof(coords[0]);
+
+    memset(&ctrls, 0, sizeof(ctrls));
+    ctrls.ctrl_class = V4L2_CID_USER_CLASS;
+    ctrls.count      = 1;
+    ctrls.controls   = ctrl;
+    ctrl[0].id       = V4L2_CID_USER_ESP_ISP_DPC_STATIC;
+    ctrl[0].size     = sizeof(esp_video_isp_dpc_static_t);
+    ctrl[0].p_u8     = (uint8_t *)&dpc_set;
+
+    ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls);
+    TEST_ESP_OK(ret);
+
+    /* Mutate caller buffer to verify the driver made an internal copy */
+    coords[0].x = 0;
+    coords[0].y = 0;
+
+    memset(&dpc_get, 0, sizeof(dpc_get));
+    ctrl[0].p_u8 = (uint8_t *)&dpc_get;
+    ret = ioctl(fd, VIDIOC_G_EXT_CTRLS, &ctrls);
+    TEST_ESP_OK(ret);
+
+    TEST_ASSERT_TRUE(dpc_get.enable);
+    TEST_ASSERT_EQUAL_UINT32(3, dpc_get.static_cfg.dead_pixel_count);
+    TEST_ASSERT_NOT_NULL(dpc_get.static_cfg.dead_pixel_coords);
+    TEST_ASSERT_EQUAL_UINT16(10, dpc_get.static_cfg.dead_pixel_coords[0].x);
+    TEST_ASSERT_EQUAL_UINT16(20, dpc_get.static_cfg.dead_pixel_coords[0].y);
+    TEST_ASSERT_EQUAL_UINT16(30, dpc_get.static_cfg.dead_pixel_coords[1].x);
+    TEST_ASSERT_EQUAL_UINT16(40, dpc_get.static_cfg.dead_pixel_coords[1].y);
+    TEST_ASSERT_EQUAL_UINT16(50, dpc_get.static_cfg.dead_pixel_coords[2].x);
+    TEST_ASSERT_EQUAL_UINT16(60, dpc_get.static_cfg.dead_pixel_coords[2].y);
+
+    dpc_set.enable = false;
+    ctrl[0].p_u8 = (uint8_t *)&dpc_set;
+    ret = ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls);
+    TEST_ESP_OK(ret);
+
+    /* Invalid payload checks (NULL pointer and truncated size) */
+    ctrl[0].p_u8 = NULL;
+    ctrl[0].size = sizeof(esp_video_isp_dpc_static_t);
+    TEST_ASSERT_EQUAL(-1, ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls));
+    TEST_ASSERT_EQUAL(EINVAL, errno);
+    TEST_ASSERT_EQUAL(-1, ioctl(fd, VIDIOC_G_EXT_CTRLS, &ctrls));
+    TEST_ASSERT_EQUAL(EINVAL, errno);
+
+    ctrl[0].p_u8 = (uint8_t *)&dpc_set;
+    ctrl[0].size = sizeof(esp_video_isp_dpc_static_t) - 1;
+    TEST_ASSERT_EQUAL(-1, ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls));
+    TEST_ASSERT_EQUAL(EINVAL, errno);
+    ctrl[0].p_u8 = (uint8_t *)&dpc_get;
+    TEST_ASSERT_EQUAL(-1, ioctl(fd, VIDIOC_G_EXT_CTRLS, &ctrls));
+    TEST_ASSERT_EQUAL(EINVAL, errno);
+
+    memset(&dpc_get, 0, sizeof(dpc_get));
+    ctrl[0].size = sizeof(esp_video_isp_dpc_static_t);
     ctrl[0].p_u8 = (uint8_t *)&dpc_get;
     ret = ioctl(fd, VIDIOC_G_EXT_CTRLS, &ctrls);
     TEST_ESP_OK(ret);
