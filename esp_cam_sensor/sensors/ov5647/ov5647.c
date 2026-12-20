@@ -36,8 +36,8 @@ static const esp_cam_sensor_isp_info_t ov5647_isp_info[] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = 81666700,
-            .vts = 1896,
-            .hts = 984,
+            .vts = 1732,
+            .hts = 2394,
             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
         }
     },
@@ -45,8 +45,8 @@ static const esp_cam_sensor_isp_info_t ov5647_isp_info[] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = 81666700,
-            .vts = 1896,
-            .hts = 984,
+            .vts = 984,
+            .hts = 1896,
             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
         }
     },
@@ -54,8 +54,8 @@ static const esp_cam_sensor_isp_info_t ov5647_isp_info[] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = 81666700,
-            .vts = 1896,
-            .hts = 984,
+            .vts = 984,
+            .hts = 1896,
             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
         }
     },
@@ -63,8 +63,8 @@ static const esp_cam_sensor_isp_info_t ov5647_isp_info[] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = 81666700,
-            .vts = 1104,
-            .hts = 2416,
+            .vts = 1199,
+            .hts = 2271,
             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
         }
     },
@@ -72,8 +72,8 @@ static const esp_cam_sensor_isp_info_t ov5647_isp_info[] = {
         .isp_v1_info = {
             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
             .pclk = 88333333,
-            .vts = 1796,
-            .hts = 1093,
+            .vts = 1093,
+            .hts = 1796,
             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
         }
     },
