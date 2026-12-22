@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed OV5647 ISP timing (`hts`/`vts`) to match the sensor register tables (`0x380c`–`0x380f`) for each MIPI format
+- Added MAT130A 1280x960@30fps DVP YUV422 (UYVY) Flash firmware profile as a mutually exclusive choice with 1280x720@25fps (default), so enum/set_format only expose the selected module profile.
 - Fixed TCJ60 LED driver to deconfigure the LEDC channel on ESP-IDF >= 6.0 (clearing `occupied_pin_mask` and GPIO reservation), detach the PWM GPIO from the LEDC channel, and hold the off level (matching `CONFIG_CAM_LED_TCJ60_OUTPUT_INVERT`) on delete and post-channel-config initialization failures
 - Added a menuconfig brightness mode choice (`CAM_LED_TCJ60_BRIGHTNESS_MODE`) to the TCJ60 LED driver to select between 3-level control (0 to 2) and full duty range PWM control (0 to 100%). `esp_cam_led_dev_info_t` reports `brightness_range_step` 1 for TCJ60 and IR2835
 - Updated SC2337P IR IPA JSON (`sc2337p_ir.json`): 1920x1080 night LSC (`disable_gain` 20, `scale` 0.5), night Bayer filter, demosaic, sharpen, gamma 0.4545 and contrast 160; `day_keep_time_us` is 0 and `night_luma_threshold` is 4.0; wider night AWB red/blue ranges; rescaled day LSC tables; ACC saturation uses a luma table that sets saturation to 0 at low luma

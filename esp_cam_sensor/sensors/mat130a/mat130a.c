@@ -33,22 +33,40 @@ All rights reserved.
 static const char *TAG = "mat130a";
 
 #if CONFIG_SOC_LCDCAM_CAM_SUPPORTED
-#ifndef CONFIG_CAMERA_MAT130A_DVP_IF_FORMAT_INDEX_DEFAULT
-#error "Please enable the MAT130A DVP format in menuconfig"
+#if !CONFIG_CAMERA_MAT130A_DVP_YUV422_1280X720_25FPS && \
+    !CONFIG_CAMERA_MAT130A_DVP_YUV422_1280X960_30FPS
+#error "Please select a MAT130A DVP Flash firmware profile in menuconfig"
 #endif
 
+/* Exactly one Flash firmware profile is compiled in (Kconfig choice). */
 static const esp_cam_sensor_format_t mat130a_format_info_dvp[] = {
 #if CONFIG_CAMERA_MAT130A_DVP_YUV422_1280X720_25FPS
     {
         .name = "DVP_8bit_24Minput_YUV422_UYVY_1280x720_25fps",
         .format = ESP_CAM_SENSOR_PIXFORMAT_YUV422_UYVY,
         .port = ESP_CAM_SENSOR_DVP,
-        .xclk = MAT130A_DVP_PROFILE_XCLK_HZ,
-        .width = MAT130A_DVP_PROFILE_WIDTH,
-        .height = MAT130A_DVP_PROFILE_HEIGHT,
+        .xclk = MAT130A_DVP_1280X720_25FPS_XCLK_HZ,
+        .width = MAT130A_DVP_1280X720_25FPS_WIDTH,
+        .height = MAT130A_DVP_1280X720_25FPS_HEIGHT,
         .regs = NULL,
         .regs_size = 0,
-        .fps = MAT130A_DVP_PROFILE_FPS,
+        .fps = MAT130A_DVP_1280X720_25FPS_FPS,
+        .isp_info = NULL,
+        .mipi_info = {},
+        .reserved = NULL,
+    },
+#endif
+#if CONFIG_CAMERA_MAT130A_DVP_YUV422_1280X960_30FPS
+    {
+        .name = "DVP_8bit_24Minput_YUV422_UYVY_1280x960_30fps",
+        .format = ESP_CAM_SENSOR_PIXFORMAT_YUV422_UYVY,
+        .port = ESP_CAM_SENSOR_DVP,
+        .xclk = MAT130A_DVP_1280X960_30FPS_XCLK_HZ,
+        .width = MAT130A_DVP_1280X960_30FPS_WIDTH,
+        .height = MAT130A_DVP_1280X960_30FPS_HEIGHT,
+        .regs = NULL,
+        .regs_size = 0,
+        .fps = MAT130A_DVP_1280X960_30FPS_FPS,
         .isp_info = NULL,
         .mipi_info = {},
         .reserved = NULL,
@@ -224,7 +242,7 @@ static esp_err_t mat130a_set_format(esp_cam_sensor_device_t *dev,
     if (format == NULL) {
 #if CONFIG_SOC_LCDCAM_CAM_SUPPORTED
         if (dev->sensor_port == ESP_CAM_SENSOR_DVP) {
-            format = &mat130a_format_info_dvp[CONFIG_CAMERA_MAT130A_DVP_IF_FORMAT_INDEX_DEFAULT];
+            format = &mat130a_format_info_dvp[0];
         } else
 #endif
         {
@@ -232,13 +250,23 @@ static esp_err_t mat130a_set_format(esp_cam_sensor_device_t *dev,
         }
     }
 
+    const esp_cam_sensor_format_t *matched = NULL;
 #if CONFIG_SOC_LCDCAM_CAM_SUPPORTED
     if (dev->sensor_port == ESP_CAM_SENSOR_DVP) {
         ESP_RETURN_ON_FALSE(format->port == ESP_CAM_SENSOR_DVP,
                             ESP_ERR_NOT_SUPPORTED, TAG, "format is not DVP");
-        ESP_RETURN_ON_FALSE(format->width == MAT130A_DVP_PROFILE_WIDTH &&
-                            format->height == MAT130A_DVP_PROFILE_HEIGHT &&
-                            format->format == ESP_CAM_SENSOR_PIXFORMAT_YUV422_UYVY,
+        /* Only the selected Flash firmware profile is present in the table. */
+        for (size_t i = 0; i < ARRAY_SIZE(mat130a_format_info_dvp); i++) {
+            const esp_cam_sensor_format_t *entry = &mat130a_format_info_dvp[i];
+            if (format->width == entry->width &&
+                    format->height == entry->height &&
+                    format->format == entry->format &&
+                    (format->fps == 0 || format->fps == entry->fps)) {
+                matched = entry;
+                break;
+            }
+        }
+        ESP_RETURN_ON_FALSE(matched != NULL,
                             ESP_ERR_NOT_SUPPORTED, TAG, "unsupported DVP format");
     } else
 #endif
@@ -246,9 +274,9 @@ static esp_err_t mat130a_set_format(esp_cam_sensor_device_t *dev,
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    ESP_LOGD(TAG, "set_format:%s", format->name);
+    ESP_LOGD(TAG, "set_format:%s", matched->name);
 
-    dev->cur_format = format;
+    dev->cur_format = matched;
     return ESP_OK;
 }
 
@@ -310,7 +338,7 @@ static esp_err_t mat130a_priv_ioctl(esp_cam_sensor_device_t *dev,
 static esp_err_t mat130a_power_on(esp_cam_sensor_device_t *dev)
 {
     if (dev->xclk_pin >= 0) {
-        MAT130A_ENABLE_OUT_XCLK(dev->xclk_pin, MAT130A_DVP_PROFILE_XCLK_HZ);
+        MAT130A_ENABLE_OUT_XCLK(dev->xclk_pin, MAT130A_DVP_1280X720_25FPS_XCLK_HZ);
         delay_ms(12);
     }
 
@@ -397,7 +425,7 @@ esp_cam_sensor_device_t *mat130a_detect(esp_cam_sensor_config_t *config)
     dev->sensor_port = config->sensor_port;
 #if CONFIG_SOC_LCDCAM_CAM_SUPPORTED
     if (config->sensor_port == ESP_CAM_SENSOR_DVP) {
-        dev->cur_format = &mat130a_format_info_dvp[CONFIG_CAMERA_MAT130A_DVP_IF_FORMAT_INDEX_DEFAULT];
+        dev->cur_format = &mat130a_format_info_dvp[0];
     } else
 #endif
     {
