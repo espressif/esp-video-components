@@ -19,6 +19,7 @@
 - Rejected runtime VCM format changes for FP5510 and DW9714. Format is selected in menuconfig and applied once in `detect()`. With a valid device handle, `esp_cam_motor_set_format()` returns `ESP_ERR_NOT_SUPPORTED` whether or not a capture stream is running, including write-back of the format just read and `NULL` to reload the Kconfig default. Legacy DW9714 apps that used only a fixed mode must pick that format in menuconfig, rebuild, delete those set calls from init, and use `esp_cam_motor_get_format()` when the current format must be confirmed
 - Fixed the 'af' parameter error in `os04c10_default.json`
 - Added a default AF profile for SC2337P with a 400×400 statistics window.
+- Added RAW12 format support in the SC035HGS driver. 
 
 ## 2.7.0
 

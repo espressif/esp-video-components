@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -300,6 +300,18 @@ static const esp_cam_sensor_isp_info_t sc035hgs_isp_info_mipi[] = {
             .exp_def = 0x18f,
             .bayer_type = ESP_CAM_SENSOR_BAYER_BGGR,
         },
+    },
+    {
+        .isp_v1_info = {
+            .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
+            .pclk = 54000000,
+            .vts = 0x203,
+            .hts = 0x554,
+            .tline_ns = 1011,
+            .gain_def = 0,
+            .exp_def = 0x18f,
+            .bayer_type = ESP_CAM_SENSOR_BAYER_BGGR,
+        },
     }
 };
 
@@ -384,6 +396,26 @@ static const esp_cam_sensor_format_t sc035hgs_format_info_mipi[] = {
         .reserved = NULL,
     },
 #endif
+#if CONFIG_CAMERA_SC035HGS_MIPI_RAW12_640X480_120FPS
+    {
+        .name = "MIPI_2lane_27Minput_RAW12_640x480_120fps",
+        .format = ESP_CAM_SENSOR_PIXFORMAT_RAW12,
+        .port = ESP_CAM_SENSOR_MIPI_CSI,
+        .xclk = 27000000,
+        .width = 640,
+        .height = 480,
+        .regs = sc035hgs_mipi_2lane_27Minput_640x480_raw12_linear_120fps,
+        .regs_size = ARRAY_SIZE(sc035hgs_mipi_2lane_27Minput_640x480_raw12_linear_120fps),
+        .fps = 120,
+        .isp_info = &sc035hgs_isp_info_mipi[4],
+        .mipi_info = {
+            .mipi_clk = 540000000,
+            .lane_num = 2,
+            .line_sync_en = false,
+        },
+        .reserved = NULL,
+    },
+#endif
 };
 
 static const int sc035hgs_format_index[] = {
@@ -398,6 +430,9 @@ static const int sc035hgs_format_index[] = {
 #endif
 #if CONFIG_CAMERA_SC035HGS_MIPI_RAW8_640X480_100FPS
     3,
+#endif
+#if CONFIG_CAMERA_SC035HGS_MIPI_RAW12_640X480_120FPS
+    4,
 #endif
 };
 

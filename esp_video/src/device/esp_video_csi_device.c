@@ -112,7 +112,15 @@ static esp_err_t csi_prepare_format(const esp_cam_sensor_format_t *sensor_fmt,
 {
     uint32_t csi_output_v4l2_fmt = 0;
 
-    if (sensor_fmt->isp_info) {
+    /*
+     * RAW12 keeps isp_info for IPA timing and exposure, matching RAW10.
+     * The ISP cannot process RAW12, so select SBGGR12 passthrough instead of
+     * RGB565. Otherwise open and VIDIOC_S_SENSOR_FMT fail on CSI paths
+     * without format conversion.
+     */
+    if (sensor_fmt->format == ESP_CAM_SENSOR_PIXFORMAT_RAW12) {
+        csi_output_v4l2_fmt = V4L2_PIX_FMT_SBGGR12;
+    } else if (sensor_fmt->isp_info) {
         csi_output_v4l2_fmt = V4L2_DEFAULT_OUT_COLOR;
     }
 
@@ -336,6 +344,20 @@ static esp_err_t start_isp(esp_video_device_common_t *common, bool isp_swap_shor
         }
 #endif
     };
+
+#if !ESP_VIDEO_ISP_DRIVER_HAS_BYPASS
+    /*
+     * ESP-IDF 5.4 ISP constructor always validates the output format, and the
+     * RAW output path only accepts RAW8. Keep the native RAW10/RAW12 input so
+     * the programmed data type stays correct, and pass RAW8 as a placeholder
+     * output. Bypass register setup below rewrites the line width from isp_bpp.
+     */
+    if (in_out_format->isp_bypass_required &&
+            (in_out_format->isp_output_fmt == ISP_COLOR_RAW10 ||
+             in_out_format->isp_output_fmt == ISP_COLOR_RAW12)) {
+        isp_config.output_data_color_type = ISP_COLOR_RAW8;
+    }
+#endif
 
 #if ESP_VIDEO_ISP_DRIVER_HAS_BYTE_SWAP
     /**

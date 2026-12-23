@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fixed RAW12 and RAW10 bypass streaming on ESP-IDF 5.4: the legacy ISP constructor rejects RAW10/RAW12 output, so `start_isp()` now passes RAW8 as a placeholder output, keeps the native RAW input, and rewrites the bypass line width from the native bits-per-pixel. CSI input/output and the `SBGGR12` framebuffer stay on 12 bpp
+- Fixed CSI initialization to select RAW12 passthrough (`V4L2_PIX_FMT_SBGGR12`) when the sensor outputs RAW12, including formats that keep `isp_info` for IPA timing and exposure, so opening the CSI device and switching sensor formats succeed on ESP32-P4 configurations without CSI format conversion
 - ISP pipeline copies the VCM mode from `VIDIOC_G_MOTOR_FMT` into IPA focus info so AF can time DLC and LSC differently
 - Rejected `VIDIOC_S_MOTOR_FMT` whether the capture stream is stopped or started: with a motor controller and valid arguments the ioctl returns `-1` and sets `errno` to `ESRCH`. Affects legacy DW9714 apps that kept a fixed mode and only wrote back the format just read from `VIDIOC_G_MOTOR_FMT` (or relied on set during init). Upgrade: pick the needed format once in menuconfig, rebuild, remove `VIDIOC_S_MOTOR_FMT` (including same-format write-back), and keep `VIDIOC_G_MOTOR_FMT` when the current format must be confirmed
 - `examples/simple_video_server` requests YUV422 (UYVY, BT.709) only when the sensor outputs RAW8, RAW10, or RAW12. The ISP converts that RAW to UYVY before JPEG encoding, and the live stream uses the same frame. Sensors that already output YUV, RGB, or JPEG keep the current format
