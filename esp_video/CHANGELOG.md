@@ -17,6 +17,7 @@
 - Updated to use esp_sccb_intf 1.1.*
 - Added `V4L2_CID_USER_ESP_ISP_DPC_STATIC` to read and write static dead-pixel coordinates. When static DPC is enabled, the control rejects a count above the LUT size, a NULL coordinate array, coordinates outside the input frame when an ISP processor is attached, and coordinates that are not unique in ascending y/x order
 - Set the default flash size to 4MB and increased the factory partition size to 1800K for ESP32-P4 in `examples/simple_video_server`
+- Update to use esp_h264 v1.5.x. It fixes P-frame corruption from HW encoder buffers that the DMA cannot reach, and a bus hang when the encoder is reset with DMA in flight
 
 ## 2.6.0
 
