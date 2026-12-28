@@ -69,7 +69,7 @@ The request codes implemented at present are as follows. By default, only the st
    * - ``VIDIOC_S_SELECTION``/``VIDIOC_G_SELECTION``
      - MIPI-CSI cropping
    * - ``VIDIOC_S_PARM``/``VIDIOC_G_PARM``
-     - Capture frame interval; an H.264 device can use this command to configure or query the frame rate (it can also be set after streaming has started)
+     - Capture frame interval; for camera devices, Kconfig ``ESP_VIDEO_FPS_CTRL_MODE`` selects either ``ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP`` (default, including when ``ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER`` is enabled), ``ESP_VIDEO_FPS_CTRL_HARDWARE``, or ``ESP_VIDEO_FPS_CTRL_AUTO`` (binds each capture device independently at creation time by sensor ``ESP_CAM_SENSOR_FPS`` support; no per-device runtime fallback). Hardware path: no sensor FPS control returns ``ioctl`` ``-1``/``ESRCH``; out of range returns ``-1``/``EINVAL``. Software skip: mode-FPS divisors only; sensor FPS not written. An H.264 device can use this command to configure or query the frame rate (it can also be set after streaming has started)
    * - ``VIDIOC_S_SENSOR_FMT``/``VIDIOC_G_SENSOR_FMT``/``VIDIOC_ENUM_SENSOR_FMT``
      - Camera sensor output format: set/get/enumerate
    * - ``VIDIOC_G_MOTOR_FMT``
@@ -989,7 +989,7 @@ Set/Get Stream Parameters
 
 - Command (request code): ``VIDIOC_S_PARM``/``VIDIOC_G_PARM``
 - Command parameter: ``struct v4l2_streamparm``
-- Applicable scope: the frame interval of a capture device. An H.264 encoder can use ``timeperframe`` to configure or query the frame rate, and can change encoding parameters after streaming has started
+- Applicable scope: the frame interval of a capture device. For camera devices, behavior is controlled by the ``ESP_VIDEO_FPS_CTRL_MODE`` Kconfig choice (with no per-device runtime fallback between hardware FPS and software skip). Default: ``ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP``, including when ``ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER`` is enabled. Select ``ESP_VIDEO_FPS_CTRL_HARDWARE`` or ``ESP_VIDEO_FPS_CTRL_AUTO`` when the sensor output rate must change (for example for AGC slow-shutter). ``ESP_VIDEO_FPS_CTRL_HARDWARE`` forces all camera devices to program sensor output FPS through ``ESP_CAM_SENSOR_FPS`` (for example VTS on SC2336/SC2337P); if the sensor has no such control, both ``VIDIOC_S_PARM`` and ``VIDIOC_G_PARM`` fail with ``ioctl`` returning ``-1`` and ``errno=ESRCH`` (driver status ``ESP_ERR_NOT_SUPPORTED`` before VFS mapping); requests below the driver minimum or outside the maximum/step fail with ``-1`` and ``errno=EINVAL`` (driver status ``ESP_ERR_INVALID_ARG``). ``ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP`` keeps the sensor at the mode FPS and only drops frames in the capture path, accepting only FPS values that divide the current mode FPS; with the ISP pipeline controller, AGC slow-shutter FPS metadata is ignored. ``ESP_VIDEO_FPS_CTRL_AUTO`` binds each capture device (MIPI-CSI, DVP, SPI) independently at creation time by querying ``ESP_CAM_SENSOR_FPS`` on its attached sensor: sensors exposing that control use the hardware FPS path, while other sensors use software frame skip, and once bound a device never falls back between the two at runtime. An H.264 encoder can use ``timeperframe`` to configure or query the frame rate, and can change encoding parameters after streaming has started
 
 **Field Description**:
 

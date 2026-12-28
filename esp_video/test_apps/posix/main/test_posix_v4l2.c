@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <inttypes.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -21,6 +22,7 @@
 #endif
 
 #include "example_video_common.h"
+#include "esp_cam_sensor.h"
 #include "esp_video_ioctl.h"
 
 #define VIDEO_BUFFER_NUM 2
@@ -32,7 +34,42 @@
 #define TEST_JPEG_WIDTH      128
 #define TEST_JPEG_HEIGHT     128
 
+/* SC2336 / SC2337P VTS register max used by sensor hw_min_fps(). */
+#define TEST_SENSOR_VTS_MAX  0x7fff
+
 void setUp(void);
+
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+/**
+ * Lowest integer FPS the mode can sustain with VTS <= TEST_SENSOR_VTS_MAX:
+ * ceil(pclk / (hts * VTS_MAX)), matching SC2336/SC2337P.
+ */
+static uint32_t test_sensor_hw_min_fps(const esp_cam_sensor_format_t *fmt)
+{
+    uint32_t pclk;
+    uint32_t hts;
+    uint64_t den;
+    uint32_t fps;
+
+    if (!fmt || !fmt->isp_info || fmt->fps == 0) {
+        return 1;
+    }
+    pclk = fmt->isp_info->isp_v1_info.pclk;
+    hts = fmt->isp_info->isp_v1_info.hts;
+    if (pclk == 0 || hts == 0) {
+        return 1;
+    }
+    den = (uint64_t)hts * TEST_SENSOR_VTS_MAX;
+    fps = (uint32_t)((pclk + den - 1) / den);
+    if (fps < 1) {
+        fps = 1;
+    }
+    if (fps > fmt->fps) {
+        fps = fmt->fps;
+    }
+    return fps;
+}
+#endif /* CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO */
 
 TEST_CASE("V4L2 init/deinit", "[video]")
 {
@@ -947,6 +984,18 @@ TEST_CASE("V4L2 set/get param", "[video]")
     printf("fps=%0.4f\n", (float)timeperframe->denominator / timeperframe->numerator);
 
     fps = timeperframe->denominator / timeperframe->numerator;
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+    esp_cam_sensor_format_t sensor_fmt;
+    uint32_t hw_min;
+    uint32_t hw_max;
+    int rates_tested = 0;
+
+    memset(&sensor_fmt, 0, sizeof(sensor_fmt));
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_SENSOR_FMT, &sensor_fmt));
+    hw_min = test_sensor_hw_min_fps(&sensor_fmt);
+    hw_max = sensor_fmt.fps ? sensor_fmt.fps : (uint32_t)fps;
+    printf("hardware FPS range=[%" PRIu32 ", %" PRIu32 "]\n", hw_min, hw_max);
+#endif
     for (int i = 2; i <= fps; i++) {
         if (fps % i != 0) {
             continue;
@@ -955,6 +1004,14 @@ TEST_CASE("V4L2 set/get param", "[video]")
 
         printf("test fps=%d\n", div_fps);
 
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+        if ((uint32_t)div_fps < hw_min || (uint32_t)div_fps > hw_max) {
+            printf("skip fps=%d (outside hardware FPS range [%" PRIu32 ", %" PRIu32 "])\n",
+                   div_fps, hw_min, hw_max);
+            continue;
+        }
+#endif
+
         memset(&sparm, 0, sizeof(sparm));
         sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         cparam->capability = V4L2_CAP_TIMEPERFRAME;
@@ -962,6 +1019,9 @@ TEST_CASE("V4L2 set/get param", "[video]")
         timeperframe->denominator = div_fps;
         ret = ioctl(fd, VIDIOC_S_PARM, &sparm);
         TEST_ESP_OK(ret);
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+        rates_tested++;
+#endif
 
         memset(&req, 0, sizeof(req));
         req.count  = buf_count;
@@ -1016,11 +1076,395 @@ TEST_CASE("V4L2 set/get param", "[video]")
         TEST_ASSERT_EQUAL_INT(timeperframe->numerator, 1);
         TEST_ASSERT_EQUAL_INT(timeperframe->denominator, div_fps);
     }
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+    TEST_ASSERT_GREATER_THAN(0, rates_tested);
+#endif
 
     close(fd);
 
     TEST_ESP_OK(example_video_deinit());
 }
+
+#if (CONFIG_CAMERA_SC2336 || CONFIG_CAMERA_SC2337P) && (CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO)
+static bool test_find_sensor_fmt_hw_min_gt(int fd, uint32_t min_floor, esp_cam_sensor_format_t *out)
+{
+    struct v4l2_sensor_format_enum sensor_enum;
+
+    for (uint32_t i = 0; ; i++) {
+        memset(&sensor_enum, 0, sizeof(sensor_enum));
+        sensor_enum.index = i;
+        if (ioctl(fd, VIDIOC_ENUM_SENSOR_FMT, &sensor_enum) != 0) {
+            return false;
+        }
+        if (test_sensor_hw_min_fps(&sensor_enum.format) > min_floor) {
+            *out = sensor_enum.format;
+            return true;
+        }
+    }
+}
+
+TEST_CASE("V4L2 set/get param hardware FPS", "[video]")
+{
+    int fd;
+    int ret;
+    int mode_fps;
+    int target_fps = -1;
+    uint32_t hw_min;
+    esp_cam_sensor_format_t sensor_fmt;
+    struct v4l2_streamparm sparm;
+    struct v4l2_captureparm *cparam = &sparm.parm.capture;
+    struct v4l2_fract *timeperframe = &cparam->timeperframe;
+
+    setUp();
+
+    TEST_ESP_OK(example_video_init());
+
+    fd = open(TEST_APP_VIDEO_DEVICE, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    memset(&sensor_fmt, 0, sizeof(sensor_fmt));
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_SENSOR_FMT, &sensor_fmt));
+    hw_min = test_sensor_hw_min_fps(&sensor_fmt);
+    mode_fps = sensor_fmt.fps;
+    TEST_ASSERT_GREATER_OR_EQUAL((int)hw_min, mode_fps);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_G_PARM, &sparm);
+    TEST_ESP_OK(ret);
+    TEST_ASSERT_EQUAL_INT(V4L2_CAP_TIMEPERFRAME, cparam->capability & V4L2_CAP_TIMEPERFRAME);
+    TEST_ASSERT_EQUAL_INT(1, timeperframe->numerator);
+    TEST_ASSERT_EQUAL_INT(mode_fps, timeperframe->denominator);
+
+    /* Prefer a non-divisor inside [hw_min, mode_fps) so software skip cannot satisfy. */
+    for (int fps = mode_fps - 1; fps >= (int)hw_min; fps--) {
+        if (mode_fps % fps != 0) {
+            target_fps = fps;
+            break;
+        }
+    }
+    if (target_fps < 0) {
+        target_fps = (mode_fps > (int)hw_min) ? (int)hw_min : mode_fps;
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL((int)hw_min, target_fps);
+    TEST_ASSERT_LESS_OR_EQUAL(mode_fps, target_fps);
+    printf("mode_fps=%d hw_min=%" PRIu32 " target_fps=%d\n", mode_fps, hw_min, target_fps);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    cparam->capability = V4L2_CAP_TIMEPERFRAME;
+    timeperframe->numerator = 1;
+    timeperframe->denominator = target_fps;
+    ret = ioctl(fd, VIDIOC_S_PARM, &sparm);
+    TEST_ESP_OK(ret);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_G_PARM, &sparm);
+    TEST_ESP_OK(ret);
+    TEST_ASSERT_EQUAL_INT(V4L2_CAP_TIMEPERFRAME, cparam->capability & V4L2_CAP_TIMEPERFRAME);
+    TEST_ASSERT_EQUAL_INT(1, timeperframe->numerator);
+    TEST_ASSERT_EQUAL_INT(target_fps, timeperframe->denominator);
+
+    /* Restore mode max FPS. */
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    cparam->capability = V4L2_CAP_TIMEPERFRAME;
+    timeperframe->numerator = 1;
+    timeperframe->denominator = mode_fps;
+    ret = ioctl(fd, VIDIOC_S_PARM, &sparm);
+    TEST_ESP_OK(ret);
+
+    close(fd);
+
+    TEST_ESP_OK(example_video_deinit());
+}
+
+/*
+ * Hardware FPS control rejects rates below the VTS floor (no software skip mix-in).
+ * Pick a mode whose floor is > 1: RAW10 1080p@25 2-lane has floor 1, so 1 fps is valid there.
+ */
+TEST_CASE("V4L2 S_PARM rejects FPS below hardware floor", "[video]")
+{
+    int fd;
+    int ret;
+    uint32_t hw_min;
+    uint32_t before_fps;
+    uint32_t after_fps;
+    esp_cam_sensor_format_t fmt;
+    struct v4l2_streamparm sparm;
+    struct v4l2_captureparm *cparam = &sparm.parm.capture;
+    struct v4l2_fract *timeperframe = &cparam->timeperframe;
+
+    setUp();
+    TEST_ESP_OK(example_video_init());
+
+    fd = open(TEST_APP_VIDEO_DEVICE, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    if (!test_find_sensor_fmt_hw_min_gt(fd, 1, &fmt)) {
+        close(fd);
+        TEST_ESP_OK(example_video_deinit());
+        TEST_IGNORE_MESSAGE("no sensor format with hardware FPS floor > 1");
+    }
+
+    TEST_ESP_OK(ioctl(fd, VIDIOC_S_SENSOR_FMT, &fmt));
+    hw_min = test_sensor_hw_min_fps(&fmt);
+    TEST_ASSERT_GREATER_THAN(1, hw_min);
+    printf("reject-below-floor mode=%s hw_min=%" PRIu32 "\n",
+           fmt.name ? fmt.name : "(null)", hw_min);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_G_PARM, &sparm);
+    TEST_ESP_OK(ret);
+    before_fps = timeperframe->denominator / timeperframe->numerator;
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    cparam->capability = V4L2_CAP_TIMEPERFRAME;
+    timeperframe->numerator = 1;
+    timeperframe->denominator = hw_min - 1;
+    errno = 0;
+    ret = ioctl(fd, VIDIOC_S_PARM, &sparm);
+    TEST_ASSERT_EQUAL_INT(-1, ret);
+    TEST_ASSERT_EQUAL_INT(EINVAL, errno);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_G_PARM, &sparm);
+    TEST_ESP_OK(ret);
+    after_fps = timeperframe->denominator / timeperframe->numerator;
+    TEST_ASSERT_EQUAL_UINT32(before_fps, after_fps);
+
+    close(fd);
+    TEST_ESP_OK(example_video_deinit());
+}
+
+#if CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES > 0
+/*
+ * After hardware S_PARM down-shift, STREAMOFF drain must cover the sensor
+ * output period (e.g. 50 ms at 20 fps), not only mode format->fps (~34 ms at 30).
+ */
+TEST_CASE("V4L2 stream off drain follows hardware FPS", "[video]")
+{
+    int fd;
+    int ret;
+    int mode_fps;
+    int low_fps;
+    int buf_count = 3;
+    int val;
+    int64_t t0;
+    int64_t stop_us_low;
+    int64_t stop_us_mode;
+    uint32_t expect_low_ms;
+    uint32_t expect_mode_ms;
+    struct v4l2_buffer buf;
+    struct v4l2_requestbuffers req;
+    struct v4l2_streamparm sparm;
+    struct v4l2_captureparm *cparam = &sparm.parm.capture;
+    struct v4l2_fract *timeperframe = &cparam->timeperframe;
+    struct v4l2_restart_config restart_config = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .restart_sensor = true,
+    };
+
+    setUp();
+    TEST_ESP_OK(example_video_init());
+
+    fd = open(TEST_APP_VIDEO_DEVICE, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_G_PARM, &sparm);
+    TEST_ESP_OK(ret);
+    mode_fps = timeperframe->denominator / timeperframe->numerator;
+    TEST_ASSERT_GREATER_OR_EQUAL(20, mode_fps);
+
+    /* Hardware FPS accepts non-divisors; 20 fps is the review case on 30 fps modes. */
+    low_fps = (mode_fps > 20) ? 20 : (mode_fps / 2);
+    TEST_ASSERT_GREATER_THAN(0, low_fps);
+    TEST_ASSERT_LESS_THAN(mode_fps, low_fps);
+    expect_low_ms = (1000U + (uint32_t)low_fps - 1U) / (uint32_t)low_fps;
+    expect_mode_ms = (1000U + (uint32_t)mode_fps - 1U) / (uint32_t)mode_fps;
+    expect_low_ms *= CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES;
+    expect_mode_ms *= CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES;
+
+    memset(&req, 0, sizeof(req));
+    req.count = buf_count;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    ret = ioctl(fd, VIDIOC_REQBUFS, &req);
+    TEST_ESP_OK(ret);
+
+    for (int j = 0; j < buf_count; j++) {
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = j;
+        ret = ioctl(fd, VIDIOC_QUERYBUF, &buf);
+        TEST_ESP_OK(ret);
+        ret = ioctl(fd, VIDIOC_QBUF, &buf);
+        TEST_ESP_OK(ret);
+    }
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    cparam->capability = V4L2_CAP_TIMEPERFRAME;
+    timeperframe->numerator = 1;
+    timeperframe->denominator = low_fps;
+    ret = ioctl(fd, VIDIOC_S_PARM, &sparm);
+    TEST_ESP_OK(ret);
+
+    val = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_STREAMON, &val);
+    TEST_ESP_OK(ret);
+
+    /* One DQBUF so the sensor is mid-stream before measuring STREAMOFF. */
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    ret = ioctl(fd, VIDIOC_DQBUF, &buf);
+    TEST_ESP_OK(ret);
+    ret = ioctl(fd, VIDIOC_QBUF, &buf);
+    TEST_ESP_OK(ret);
+
+    t0 = esp_timer_get_time();
+    val = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_STREAMOFF, &val);
+    TEST_ESP_OK(ret);
+    stop_us_low = esp_timer_get_time() - t0;
+    TEST_ASSERT_GREATER_OR_EQUAL((int64_t)expect_low_ms * 1000, stop_us_low);
+    printf("STREAMOFF at %d fps: %" PRId64 " us (expect >= %" PRIu32 " ms)\n",
+           low_fps, stop_us_low, expect_low_ms);
+
+    /* Re-queue and cycle stop/start + sensor restart at low FPS. */
+    for (int j = 0; j < buf_count; j++) {
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = j;
+        ret = ioctl(fd, VIDIOC_QBUF, &buf);
+        TEST_ESP_OK(ret);
+    }
+    val = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_STREAMON, &val);
+    TEST_ESP_OK(ret);
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    ret = ioctl(fd, VIDIOC_DQBUF, &buf);
+    TEST_ESP_OK(ret);
+    ret = ioctl(fd, VIDIOC_QBUF, &buf);
+    TEST_ESP_OK(ret);
+
+    ret = ioctl(fd, VIDIOC_RESTART, &restart_config);
+    TEST_ESP_OK(ret);
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    ret = ioctl(fd, VIDIOC_DQBUF, &buf);
+    TEST_ESP_OK(ret);
+    ret = ioctl(fd, VIDIOC_QBUF, &buf);
+    TEST_ESP_OK(ret);
+
+    memset(&sparm, 0, sizeof(sparm));
+    sparm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    cparam->capability = V4L2_CAP_TIMEPERFRAME;
+    timeperframe->numerator = 1;
+    timeperframe->denominator = mode_fps;
+    ret = ioctl(fd, VIDIOC_S_PARM, &sparm);
+    TEST_ESP_OK(ret);
+
+    t0 = esp_timer_get_time();
+    val = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ret = ioctl(fd, VIDIOC_STREAMOFF, &val);
+    TEST_ESP_OK(ret);
+    stop_us_mode = esp_timer_get_time() - t0;
+    TEST_ASSERT_GREATER_OR_EQUAL((int64_t)expect_mode_ms * 1000, stop_us_mode);
+    printf("STREAMOFF at %d fps: %" PRId64 " us (expect >= %" PRIu32 " ms)\n",
+           mode_fps, stop_us_mode, expect_mode_ms);
+
+    close(fd);
+    TEST_ESP_OK(example_video_deinit());
+}
+#endif /* CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES > 0 */
+#endif /* (SC2336 || SC2337P) && FPS_CTRL_HARDWARE */
+
+#if CONFIG_CAMERA_SC2336 || CONFIG_CAMERA_SC2337P
+static void assert_timing_ctrl_read_only(int fd, uint32_t id)
+{
+    struct v4l2_query_ext_ctrl qctrl;
+    struct v4l2_ext_controls controls;
+    struct v4l2_ext_control control;
+    int32_t got;
+
+    memset(&qctrl, 0, sizeof(qctrl));
+    qctrl.id = id;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl));
+    TEST_ASSERT_EQUAL_UINT32(id, qctrl.id);
+    TEST_ASSERT_TRUE(qctrl.flags & V4L2_CTRL_FLAG_READ_ONLY);
+    TEST_ASSERT_GREATER_THAN(0, qctrl.maximum);
+
+    memset(&controls, 0, sizeof(controls));
+    memset(&control, 0, sizeof(control));
+    controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+    controls.count = 1;
+    controls.controls = &control;
+    control.id = id;
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls));
+    got = control.value;
+    TEST_ASSERT_GREATER_THAN(0, got);
+
+    control.value = got;
+    TEST_ASSERT_EQUAL_INT(-1, ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls));
+    TEST_ESP_OK(ioctl(fd, VIDIOC_G_EXT_CTRLS, &controls));
+    TEST_ASSERT_EQUAL_INT32(got, control.value);
+}
+
+TEST_CASE("V4L2 SC2336/SC2337P timing controls are read-only", "[video]")
+{
+    int fd;
+    uint32_t id = 0;
+    bool saw_full_max = false;
+    bool saw_frame_time = false;
+
+    setUp();
+
+    TEST_ESP_OK(example_video_init());
+
+    fd = open(TEST_APP_VIDEO_DEVICE, O_RDWR);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+
+    assert_timing_ctrl_read_only(fd, V4L2_CID_CAMERA_FULL_MAX_EXPOSURE);
+    assert_timing_ctrl_read_only(fd, V4L2_CID_CAMERA_FRAME_TIME_US);
+
+    for (;;) {
+        struct v4l2_query_ext_ctrl qctrl;
+
+        memset(&qctrl, 0, sizeof(qctrl));
+        qctrl.id = id | V4L2_CTRL_FLAG_NEXT_CTRL;
+        if (ioctl(fd, VIDIOC_QUERY_EXT_CTRL, &qctrl) != 0) {
+            break;
+        }
+        TEST_ASSERT_GREATER_THAN(id, qctrl.id);
+        if (qctrl.id == V4L2_CID_CAMERA_FULL_MAX_EXPOSURE) {
+            TEST_ASSERT_TRUE(qctrl.flags & V4L2_CTRL_FLAG_READ_ONLY);
+            saw_full_max = true;
+        } else if (qctrl.id == V4L2_CID_CAMERA_FRAME_TIME_US) {
+            TEST_ASSERT_TRUE(qctrl.flags & V4L2_CTRL_FLAG_READ_ONLY);
+            saw_frame_time = true;
+        }
+        id = qctrl.id;
+    }
+    TEST_ASSERT_TRUE(saw_full_max);
+    TEST_ASSERT_TRUE(saw_frame_time);
+
+    close(fd);
+    TEST_ESP_OK(example_video_deinit());
+}
+#endif /* CONFIG_CAMERA_SC2336 || CONFIG_CAMERA_SC2337P */
 #endif /* CONFIG_ESP_VIDEO_ENABLE_MIPI_CSI_VIDEO_DEVICE */
 
 TEST_CASE("V4L2 set/get timeout", "[video]")

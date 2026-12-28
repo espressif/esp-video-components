@@ -928,6 +928,36 @@ Saturation runs after init. `esp_ipa_pipeline_ioctl()` `ESP_IPA_ACC_S_SAT_STATUS
 ```json
 "agc":
 {
+    "slow_shutter":
+    {
+        "enable": true,
+        "low_fps": 20,
+        "gain_enter": 4.0,
+        "gain_exit": 2.0,
+        "debounce_frames": 2
+    }
+}
+```
+
+| Parameter | Type | Range | Description |
+|:-:|:-:|:-:|:-|
+| slow_shutter | Object | / | Optional two-state auto frame-rate reduction (full FPS ↔ `low_fps`) |
+| enable | Bool | true or false | Enable the slow-shutter state machine; default / omitted is `false` |
+| low_fps | Integer | ≥ 1 and < format max FPS | Low-rate tier FPS; VTS is switched in one step |
+| gain_enter | Float | > `gain_exit` | Enter low tier when exposure is near the current max and gain ≥ this value |
+| gain_exit | Float | > 0 and < `gain_enter` | Exit when full-rate equivalent gain `G×T/Tmax_full` ≤ this value and exposure already fits full-rate max |
+| debounce_frames | Integer | 1–255 | Consecutive satisfied frames required before switching; counted after exposure/gain settle (`frame_delay`). Stored in `uint8_t` |
+
+* Note: incompatible with `gain_only`
+* Note: FPS changes in one step; exposure then climbs or falls so luminance does not jump. `full` / `part` (while on the anti-flicker grid) use the AC-derived anti-flicker step; `none` uses the sensor line step. `part` that has left the grid for short exposure is not ramped per frame
+* Note: with `slow_shutter` enabled, `S_MIN_EXPOSURE` / `S_MAX_EXPOSURE` must leave a non-empty window at full-rate max exposure as well as at the current FPS; otherwise the setter returns an error and keeps the previous limit
+* Note: init and `esp_ipa_pipeline_set_config()` start in the low tier whenever `0 < sensor.cur_fps < max_fps` (not only when `sensor.cur_fps == low_fps`), so a later exit can still request full FPS even after changing `low_fps`
+
+---
+
+```json
+"agc":
+{
     "gain":
     {
         "min_step": 0.0001,

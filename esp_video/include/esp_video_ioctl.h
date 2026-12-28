@@ -112,6 +112,8 @@ struct v4l2_sensor_format_enum {
 
 #define V4L2_CID_IRCUT_MODE             (V4L2_CID_CAMERA_CLASS_BASE + 44)
 #define V4L2_CID_IR_LED_BRIGHTNESS      (V4L2_CID_CAMERA_CLASS_BASE + 45)
+#define V4L2_CID_CAMERA_FULL_MAX_EXPOSURE (V4L2_CID_CAMERA_CLASS_BASE + 46) /*!< Full-rate max exposure (lines), read-only */
+#define V4L2_CID_CAMERA_FRAME_TIME_US   (V4L2_CID_CAMERA_CLASS_BASE + 47) /*!< Sensor output frame period (us), read-only */
 
 /**
  * @brief Use this class to call esp_cam_sensor ioctl commands directly, this is only

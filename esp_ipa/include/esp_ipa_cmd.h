@@ -48,6 +48,7 @@ extern "C" {
 #define ESP_IPA_AGC_S_METER_TARGET_OFFSET       ESP_IPA_IOW(ESP_IPA_IOC_TYPE_AGC,  9, float) /* Same luma shift added to JSON target / target_low / target_high */
 #define ESP_IPA_AGC_G_METER_TARGET_OFFSET       ESP_IPA_IOR(ESP_IPA_IOC_TYPE_AGC, 10, float)
 #define ESP_IPA_AGC_S_RESET_TOTAL_GAIN          ESP_IPA_IO(ESP_IPA_IOC_TYPE_AGC,  11) /* Drop the filtered total-gain anchor. The next correction uses the current frame */
+#define ESP_IPA_AGC_S_RESET_SLOW_SHUTTER        ESP_IPA_IO(ESP_IPA_IOC_TYPE_AGC,  12) /* Rematch slow shutter after app S_PARM or format change; not for AGC-requested FPS */
 
 #define ESP_IPA_AF_S_RESET          ESP_IPA_IO(ESP_IPA_IOC_TYPE_AF,  1) /* Restore JSON windows and weights, then restart the scan */
 #define ESP_IPA_AF_G_WINDOWS        ESP_IPA_IOR(ESP_IPA_IOC_TYPE_AF, 2, esp_ipa_af_windows_t)

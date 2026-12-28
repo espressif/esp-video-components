@@ -304,4 +304,13 @@ if CAMERA_SC2336
 
             Ensure the file exists and contains valid JSON configuration
             parameters compatible with the SC2336 sensor.
+
+    config CAMERA_SC2336_TEST_HOOKS
+        bool "Enable SC2336 test hooks"
+        default n
+        help
+            Expose SC2336 helpers used by unit tests (VTS high-byte or
+            low-byte write failure, VTS register read failure, shutter
+            readback failure, SCCB sequence logging, and a one-shot SCCB
+            delay). Keep disabled in production.
 endif

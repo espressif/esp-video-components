@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "sdkconfig.h"
@@ -333,21 +334,36 @@ esp_err_t esp_video_isp_pipeline_get_agc_meter_target_offset(float *offset);
 
 /**
  * @brief Sensor exposure and gain last applied by AGC.
+ *
+ * The first six members match the v2.6.0 layout. `full_max_exposure_us` is
+ * appended for slow-shutter; `esp_video_isp_pipeline_get_sensor_ae()` never
+ * writes past the v2.6.0 size so binary callers with a 24-byte buffer stay safe.
+ * Use `esp_video_isp_pipeline_get_sensor_ae_sized()` with `sizeof(*ae)` or
+ * `esp_video_isp_pipeline_get_sensor_full_max_exposure_us()` for the new field.
  */
 typedef struct esp_video_isp_pipeline_sensor_ae {
-    uint32_t exposure_us;       /*!< Current exposure in microseconds */
-    uint32_t min_exposure_us;   /*!< Sensor minimum exposure in microseconds */
-    uint32_t max_exposure_us;   /*!< Sensor maximum exposure in microseconds */
-    float gain;                 /*!< Current gain; 1.0 is the sensor minimum */
-    float min_gain;             /*!< Sensor minimum gain */
-    float max_gain;             /*!< Sensor maximum gain */
+    uint32_t exposure_us;          /*!< Current exposure in microseconds */
+    uint32_t min_exposure_us;      /*!< Sensor minimum exposure in microseconds */
+    uint32_t max_exposure_us;      /*!< Sensor maximum exposure in microseconds */
+    float gain;                    /*!< Current gain; 1.0 is the sensor minimum */
+    float min_gain;                /*!< Sensor minimum gain */
+    float max_gain;                /*!< Sensor maximum gain */
+    uint32_t full_max_exposure_us; /*!< Full-rate max exposure (us); for slow-shutter exit */
 } esp_video_isp_pipeline_sensor_ae_t;
+
+/** Bytes filled by `esp_video_isp_pipeline_get_sensor_ae()` (v2.6.0 six-field layout). */
+#define ESP_VIDEO_ISP_PIPELINE_SENSOR_AE_SIZE_V260 \
+    offsetof(esp_video_isp_pipeline_sensor_ae_t, full_max_exposure_us)
 
 /**
  * @brief Get the exposure and gain last applied to the sensor
  *
  * These are the values AGC wrote, not the JSON target. If exposure and
  * gain sit at the sensor maximum, raising the target cannot brighten more.
+ *
+ * Only the v2.6.0 six fields are written. For `full_max_exposure_us`, call
+ * `esp_video_isp_pipeline_get_sensor_ae_sized(ae, sizeof(*ae))` or
+ * `esp_video_isp_pipeline_get_sensor_full_max_exposure_us()`.
  *
  * @param[out] ae Pointer to store the current exposure and gain
  *
@@ -357,6 +373,35 @@ typedef struct esp_video_isp_pipeline_sensor_ae {
  * - ESP_ERR_INVALID_STATE if the ISP pipeline is not initialized
  */
 esp_err_t esp_video_isp_pipeline_get_sensor_ae(esp_video_isp_pipeline_sensor_ae_t *ae);
+
+/**
+ * @brief Get sensor AE into a caller buffer of known size
+ *
+ * Fills the v2.6.0 six fields when @p ae_size is at least
+ * `ESP_VIDEO_ISP_PIPELINE_SENSOR_AE_SIZE_V260`. Also fills
+ * `full_max_exposure_us` when @p ae_size covers that member (e.g. `sizeof(*ae)`).
+ *
+ * @param[out] ae      Pointer to the AE struct (or a prefix buffer)
+ * @param[in]  ae_size Size of the memory at @p ae in bytes
+ *
+ * @return
+ * - ESP_OK on success
+ * - ESP_ERR_INVALID_ARG if ae is NULL or ae_size is too small for the v2.6.0 layout
+ * - ESP_ERR_INVALID_STATE if the ISP pipeline is not initialized
+ */
+esp_err_t esp_video_isp_pipeline_get_sensor_ae_sized(esp_video_isp_pipeline_sensor_ae_t *ae, size_t ae_size);
+
+/**
+ * @brief Get the full-rate max exposure used for slow-shutter exit
+ *
+ * @param[out] full_max_exposure_us Pointer to store the full-rate ceiling (us)
+ *
+ * @return
+ * - ESP_OK on success
+ * - ESP_ERR_INVALID_ARG if full_max_exposure_us is NULL
+ * - ESP_ERR_INVALID_STATE if the ISP pipeline is not initialized
+ */
+esp_err_t esp_video_isp_pipeline_get_sensor_full_max_exposure_us(uint32_t *full_max_exposure_us);
 
 /**
  * @brief Get int32_t type IPA environment variable.

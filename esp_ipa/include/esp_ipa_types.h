@@ -71,6 +71,7 @@ extern "C" {
 #define IPA_METADATA_FLAGS_DPC      (1 << 20)   /*!< Meta data has DPC */
 #define IPA_METADATA_FLAGS_IR       (1 << 21)   /*!< Meta data has IR mode */
 #define IPA_METADATA_FLAGS_WL       (1 << 22)   /*!< Meta data has white light */
+#define IPA_METADATA_FLAGS_FPS      (1 << 23)   /*!< Meta data has sensor FPS (slow shutter) */
 
 
 #define IPA_GAMMA_FLAGS_RED         (1 << 0)   /*!< GAMMA red channel needs to update */
@@ -202,6 +203,10 @@ typedef struct esp_ipa_sensor {
     float cur_gain;                         /*!< Current gain */
     float step_gain;                        /*!< Step gain; if step_gain == 0.0, step size is uneven */
 
+    uint32_t cur_fps;                       /*!< Current sensor FPS; 0 if unknown */
+    uint32_t max_fps;                       /*!< Format maximum FPS (full-rate tier); 0 if unknown */
+    uint32_t full_max_exposure;             /*!< Max exposure at full-rate FPS, unit is micro second; used by slow shutter exit */
+
     uint32_t max_ae_target_level;           /*!< Maximum Sensor AE target level */
     uint32_t min_ae_target_level;           /*!< Minimum Sensor AE target level */
     uint32_t cur_ae_target_level;           /*!< Current Sensor AE target level */
@@ -223,6 +228,15 @@ typedef struct esp_ipa_sensor {
         uint32_t step;                      /*!< IR LED brightness step */
         uint32_t cur;                       /*!< Current IR LED brightness */
     } ir_led_brightness;                    /*!< IR LED brightness */
+
+    /**
+     * Sensor line period in nanoseconds (ISP exposure register ↔ µs mapping).
+     * The ISP producer must copy the format ``tline_ns`` here. Leaving 0 uses
+     * nearest integer-step lines ``round(us / step_exposure)``, which matches
+     * an exact integer-µs period but mis-bins fractional-µs lines (e.g. FULL
+     * 8333 → read 8319 at step 26 / tline 26666 ns).
+     */
+    uint32_t tline_ns;                      /*!< Line time in ns; 0 = nearest integer step */
 } esp_ipa_sensor_t;
 
 /**
@@ -489,7 +503,20 @@ typedef struct esp_ipa_metadata {
                                                  Published together with ir_enable when IPA_METADATA_FLAGS_IR is set */
 
     esp_ipa_wl_t wl;                        /*!< White light parameters */
+
+    uint32_t fps;                           /*!< Target sensor FPS when IPA_METADATA_FLAGS_FPS is set */
 } esp_ipa_metadata_t;
+
+/**
+ * @brief AGC two-state slow shutter (auto frame-rate reduction) configuration
+ */
+typedef struct esp_ipa_agc_slow_shutter_config {
+    bool enable;                            /*!< Enable slow shutter state machine */
+    uint32_t low_fps;                       /*!< Low-rate tier FPS; must be < sensor max_fps */
+    float gain_enter;                       /*!< Enter low tier when gain >= this and exposure is near max */
+    float gain_exit;                        /*!< Exit low tier when full-rate equivalent gain <= this; must be > 0 */
+    uint8_t debounce_frames;                /*!< Consecutive frames required before switching tier */
+} esp_ipa_agc_slow_shutter_config_t;
 
 /**
  * @brief Auto gain control metering light luma priority config
@@ -1092,6 +1119,8 @@ typedef struct esp_ipa_agc_config {
 
     bool gain_only;                             /*!< When true, AGC only adjusts gain and keeps exposure fixed */
     uint32_t fixed_exposure_time;               /*!< Fixed exposure time in microseconds when gain_only is true */
+
+    esp_ipa_agc_slow_shutter_config_t slow_shutter; /*!< Two-state full/low FPS slow shutter */
 
     bool enable_log;                            /*!< Enable auto gain control algorithm log */
 } esp_ipa_agc_config_t;

@@ -82,6 +82,13 @@
                 "frame_delay": 3,
                 "max":50
             },
+            "slow_shutter": {
+                "enable": true,
+                "low_fps": 16,
+                "gain_enter": 4.0,
+                "gain_exit": 2.0,
+                "debounce_frames": 2
+            },
             "anti_flicker": {
                 "mode": "part",
                 "ac_freq": 50

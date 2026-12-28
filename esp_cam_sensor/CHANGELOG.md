@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added `ESP_CAM_SENSOR_FRAME_TIME_US` (get) and `ESP_CAM_SENSOR_FULL_MAX_EXPOSURE_VAL` (get) on SC2336/SC2337P so ISP stream-off drain and slow-shutter full-rate exposure ceiling can be read directly from the sensor driver
+- Updated SC2336/SC2337P `ESP_CAM_SENSOR_FPS` (`set_fps` / `get_fps` / `query_para_desc`) to compute the sustainable minimum FPS from `VTS_MAX`, prefer `tline_ns` with 64-bit timing math, serialize VTS/exposure operations under `exposure_mutex`, safely resync or clamp exposure across partial/failed VTS or shutter writes, and return `ESP_ERR_INVALID_STATE` when timing or format is unknown
+- Fixed SC2336/SC2337P `ESP_CAM_SENSOR_GROUP_EXP_GAIN` not to write gain or bitwise-OR `esp_err_t` after `set_exp_val` failure
+- Updated the default SC2336 IPA configuration for ESP32-P4 ECO5 (`sc2336_default_p4_eco5.json`) to enable `slow_shutter`
+- Added optional `CONFIG_CAMERA_SC2336_TEST_HOOKS` (default `n`) to inject mixed/unknown VTS, shutter readback, and SCCB timing faults in unit tests
 - Fixed OV5647 ISP timing (`hts`/`vts`) to match the sensor register tables (`0x380c`–`0x380f`) for each MIPI format
 - Added MAT130A 1280x960@30fps DVP YUV422 (UYVY) Flash firmware profile as a mutually exclusive choice with 1280x720@25fps (default), so enum/set_format only expose the selected module profile.
 - Fixed TCJ60 LED driver to deconfigure the LEDC channel on ESP-IDF >= 6.0 (clearing `occupied_pin_mask` and GPIO reservation), detach the PWM GPIO from the LEDC channel, and hold the off level (matching `CONFIG_CAM_LED_TCJ60_OUTPUT_INVERT`) on delete and post-channel-config initialization failures

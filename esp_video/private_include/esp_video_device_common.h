@@ -107,6 +107,39 @@ typedef struct esp_video_device_common_config {
     bool use_backup_element;                        /*!< true: when no queued buffer, reuse last element instead of failing */
 } esp_video_device_common_config_t;
 
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+#define ESP_VIDEO_FPS_CTRL_HW_ENABLED 1
+#else
+#define ESP_VIDEO_FPS_CTRL_HW_ENABLED 0
+#endif
+
+#if CONFIG_ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP || CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+#define ESP_VIDEO_FPS_CTRL_SW_ENABLED 1
+#else
+#define ESP_VIDEO_FPS_CTRL_SW_ENABLED 0
+#endif
+
+/**
+ * @brief Per-device frame rate control mode bound at device creation.
+ */
+typedef enum {
+    ESP_VIDEO_FPS_CTRL_SW_SKIP = 0,                 /*!< Software frame skip (delivery rate only) */
+    ESP_VIDEO_FPS_CTRL_HW_SENSOR = 1,               /*!< Hardware sensor ESP_CAM_SENSOR_FPS (e.g. VTS) */
+} esp_video_fps_ctrl_mode_t;
+
+/**
+ * @brief Monotonic per-source hardware FPS notification counters.
+ *
+ * Each source bumps its own counter under video->mutex so concurrent app,
+ * AGC (IPA), and stale (failed S_PARM) notifications never overwrite one
+ * another.
+ */
+typedef struct esp_video_hw_fps_seq {
+    uint32_t ipa;                                   /*!< Bumped on AGC-requested hardware VIDIOC_S_PARM */
+    uint32_t app;                                   /*!< Bumped on application hardware VIDIOC_S_PARM */
+    uint32_t stale;                                 /*!< Bumped when a failed hardware VIDIOC_S_PARM may have altered VTS */
+} esp_video_hw_fps_seq_t;
+
 /**
  * @brief Common device structure — MUST be first member of every device struct.
  */
@@ -116,6 +149,9 @@ typedef struct esp_video_device_common {
     uint32_t mem_caps;                              /*!< Memory capabilities */
     size_t buf_alignment;                           /*!< Buffer alignment */
     const esp_cam_sensor_format_t *sensor_format;   /*!< Sensor format */
+    esp_video_fps_ctrl_mode_t fps_ctrl_mode;        /*!< Active FPS control mode bound at device creation */
+    uint32_t format_gen;                            /*!< Bumped after a successful S_SENSOR_FMT on this device */
+    esp_video_hw_fps_seq_t hw_fps_seq;              /*!< Per-source hardware FPS counters updated under video->mutex */
     cam_ctlr_color_t in_color;                      /*!< Input color */
 
     bool use_backup_element;                        /*!< true: when no queued buffer, reuse last element instead of failing */

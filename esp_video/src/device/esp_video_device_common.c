@@ -14,11 +14,15 @@
 #include "esp_private/esp_cache_private.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_video.h"
 #include "esp_video_ioctl.h"
 #include "esp_video_internal.h"
 #include "esp_video_caps.h"
 #include "esp_video_device_common.h"
+#if CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER
+#include "esp_video_pipeline_isp.h"
+#endif
 #if ESP_VIDEO_CSI_DRIVER_HAS_EVENT
 #include "hal/mipi_csi_host_ll.h"
 #endif
@@ -461,27 +465,117 @@ fail_0:
 
 /* Stream-off returns after the sensor I2C write. The sensor stays in HS
  * until the current frame ends. Wait CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES
- * periods of the active format. The default is one frame, which covers a
- * stop that takes effect at the end of the current frame. Zero skips the
- * wait. Do not cap the result: SC2331 5 fps is 200 ms for that one frame. */
+ * periods of the *sensor output* rate. Use the longer of
+ * ESP_CAM_SENSOR_FRAME_TIME_US (measured VTS or worst-case VTS_MAX) and the
+ * integer ESP_CAM_SENSOR_FPS / mode fps period so S_PARM down-shifts,
+ * mixed-VTS readback, and format rows whose hts/pclk understate CSI
+ * (vs tline_ns / format.fps) all cover a full frame; software skip does not
+ * change the CSI period, so skip_frames is ignored here. The default is one
+ * frame. Zero skips the wait. Do not cap the result: SC2331 5 fps is 200 ms
+ * for that one frame.
+ *
+ * FreeRTOS pdMS_TO_TICKS truncates, and the first tick of vTaskDelay can be a
+ * partial period, so a raw delay of 35 ms at 100 Hz is only 3 ticks (30 ms) —
+ * short of SC2336 720p/~29 fps (~34.51 ms). Drain waits ceil(ms→ticks)+1 for
+ * phase, then confirms wall time with esp_timer before ISP delete. */
 #define VIDEO_STREAM_DRAIN_MIN_MS     4
 #define VIDEO_STREAM_DRAIN_DEFAULT_MS 50
 
 #if CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES > 0
-static uint32_t video_stream_drain_ms(const esp_cam_sensor_format_t *format)
+static uint32_t video_stream_sensor_out_fps(esp_video_device_common_t *common)
 {
-    uint32_t frames = CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES;
-    uint32_t fps = (format != NULL) ? format->fps : 0;
-    if (fps == 0) {
-        return VIDEO_STREAM_DRAIN_DEFAULT_MS;
+    uint32_t fps = 0;
+    esp_cam_sensor_param_desc_t qdesc = {
+        .id = ESP_CAM_SENSOR_FPS,
+    };
+
+    if (common->cam.sensor &&
+            esp_cam_sensor_query_para_desc(common->cam.sensor, &qdesc) == ESP_OK) {
+        uint32_t cur_fps = 0;
+
+        if (esp_cam_sensor_get_para_value(common->cam.sensor, ESP_CAM_SENSOR_FPS,
+                                          &cur_fps, sizeof(cur_fps)) == ESP_OK) {
+            fps = cur_fps;
+        }
     }
 
-    uint32_t frame_ms = (1000U + fps - 1U) / fps;
-    uint32_t drain_ms = frame_ms * frames;
+    if (fps == 0 && common->sensor_format) {
+        fps = common->sensor_format->fps;
+    }
+
+    return fps;
+}
+
+/**
+ * Prefer the sensor frame period in microseconds (measured VTS or worst-case
+ * VTS_MAX when unknown). Integer FPS under-covers mixed VTS (e.g. 2018 lines →
+ * ceil FPS 19 → 53 ms while the period is ~53.81 ms).
+ *
+ * Also never wait less than the known integer FPS / mode period: format-table
+ * hts/pclk can understate CSI vs tline_ns and format.fps (SC2336 1080p 1-lane
+ * RAW10@25: hts/pclk → 17 ms while mode fps and tline imply 40 ms). Hardware
+ * FPS and software-skip builds both use this path; skip_frames is ignored.
+ */
+static uint32_t video_stream_drain_ms(esp_video_device_common_t *common)
+{
+    uint32_t frames = CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES;
+    uint32_t frame_ms = 0;
+    uint32_t fps_ms = 0;
+    uint32_t drain_ms;
+    uint32_t fps;
+    esp_cam_sensor_param_desc_t qdesc = {
+        .id = ESP_CAM_SENSOR_FRAME_TIME_US,
+    };
+
+    if (common->cam.sensor &&
+            esp_cam_sensor_query_para_desc(common->cam.sensor, &qdesc) == ESP_OK) {
+        uint32_t frame_us = 0;
+
+        if (esp_cam_sensor_get_para_value(common->cam.sensor, ESP_CAM_SENSOR_FRAME_TIME_US,
+                                          &frame_us, sizeof(frame_us)) == ESP_OK &&
+                frame_us > 0) {
+            frame_ms = (frame_us + 999U) / 1000U;
+        }
+    }
+
+    fps = video_stream_sensor_out_fps(common);
+    if (fps > 0) {
+        fps_ms = (1000U + fps - 1U) / fps;
+    }
+
+    if (frame_ms == 0) {
+        if (fps_ms == 0) {
+            return VIDEO_STREAM_DRAIN_DEFAULT_MS;
+        }
+        frame_ms = fps_ms;
+    } else if (fps_ms > frame_ms) {
+        frame_ms = fps_ms;
+    }
+
+    drain_ms = frame_ms * frames;
     if (drain_ms < VIDEO_STREAM_DRAIN_MIN_MS) {
         return VIDEO_STREAM_DRAIN_MIN_MS;
     }
     return drain_ms;
+}
+
+static void video_stream_drain_wait(uint32_t drain_ms)
+{
+    int64_t t0 = esp_timer_get_time();
+    int64_t need_us = (int64_t)drain_ms * 1000;
+    /* Ceil ms→ticks (pdMS_TO_TICKS truncates), then +1 tick for first-tick phase. */
+    TickType_t ticks = (TickType_t)(((uint64_t)drain_ms * (uint64_t)configTICK_RATE_HZ + 999U) / 1000U);
+
+    if (ticks < 1) {
+        ticks = 1;
+    } else {
+        ticks += 1;
+    }
+    vTaskDelay(ticks);
+
+    while ((esp_timer_get_time() - t0) < need_us) {
+        vTaskDelay(1);
+    }
 }
 #endif
 
@@ -509,11 +603,11 @@ static esp_err_t common_video_stop_impl(struct esp_video *video, bool restart_se
 
 #if CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES > 0
     if (restart_sensor) {
-        uint32_t drain_ms = video_stream_drain_ms(common->sensor_format);
+        uint32_t drain_ms = video_stream_drain_ms(common);
 
-        ESP_LOGD(TAG, "drain %" PRIu32 " ms (%d frames) before ISP delete",
+        ESP_LOGD(TAG, "drain %" PRIu32 " ms (%d frames, sensor out) before ISP delete",
                  drain_ms, CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES);
-        vTaskDelay(pdMS_TO_TICKS(drain_ms));
+        video_stream_drain_wait(drain_ms);
     }
 #endif
 
@@ -726,6 +820,16 @@ static esp_err_t common_video_set_sensor_format(struct esp_video *video, const e
     }
 
     common->sensor_format = common->cam.sensor->cur_format;
+
+#if CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER
+    esp_video_isp_pipeline_notify_sensor_format_changed(video);
+#endif
+
+    /* Sensor set_format resets cur_fps to the mode default; clear software skip state. */
+    struct esp_video_param *param = CAPTURE_VIDEO_PARAM(video);
+    param->skip_frames = 0;
+    param->skip_count = 0;
+
     return ESP_OK;
 }
 
@@ -789,12 +893,138 @@ static esp_err_t common_video_get_motor_format(struct esp_video *video, esp_cam_
     return esp_cam_motor_get_format(common->cam.motor, format);
 }
 
+static esp_video_fps_ctrl_mode_t resolve_device_fps_ctrl_mode(esp_cam_sensor_device_t *sensor)
+{
+#if CONFIG_ESP_VIDEO_FPS_CTRL_HARDWARE
+    (void)sensor;
+    return ESP_VIDEO_FPS_CTRL_HW_SENSOR;
+#elif CONFIG_ESP_VIDEO_FPS_CTRL_SOFTWARE_SKIP
+    (void)sensor;
+    return ESP_VIDEO_FPS_CTRL_SW_SKIP;
+#elif CONFIG_ESP_VIDEO_FPS_CTRL_AUTO
+    if (!sensor) {
+        return ESP_VIDEO_FPS_CTRL_SW_SKIP;
+    }
+
+    esp_cam_sensor_param_desc_t qdesc = {
+        .id = ESP_CAM_SENSOR_FPS,
+    };
+    if (esp_cam_sensor_query_para_desc(sensor, &qdesc) == ESP_OK &&
+            qdesc.type == ESP_CAM_SENSOR_PARAM_TYPE_NUMBER) {
+        return ESP_VIDEO_FPS_CTRL_HW_SENSOR;
+    }
+    return ESP_VIDEO_FPS_CTRL_SW_SKIP;
+#else
+#error "Unsupported ESP_VIDEO_FPS_CTRL_MODE selection"
+#endif
+}
+
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+static esp_err_t common_video_set_parm_hw(struct esp_video *video, esp_video_device_common_t *common,
+        struct esp_video_param *param, uint32_t req_fps)
+{
+    esp_cam_sensor_param_desc_t qdesc = {
+        .id = ESP_CAM_SENSOR_FPS,
+    };
+    uint32_t hw_min;
+    uint32_t hw_max;
+    uint32_t hw_step;
+
+    if (esp_cam_sensor_query_para_desc(common->cam.sensor, &qdesc) != ESP_OK) {
+        ESP_LOGE(TAG, "sensor does not support ESP_CAM_SENSOR_FPS");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (qdesc.type != ESP_CAM_SENSOR_PARAM_TYPE_NUMBER) {
+        ESP_LOGE(TAG, "ESP_CAM_SENSOR_FPS type=%" PRIu32 " is invalid", qdesc.type);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    hw_min = (uint32_t)qdesc.number.minimum;
+    hw_max = (uint32_t)qdesc.number.maximum;
+    hw_step = qdesc.number.step;
+    if (req_fps < hw_min || req_fps > hw_max ||
+            (hw_step > 0 && ((req_fps - hw_min) % hw_step) != 0)) {
+        ESP_LOGE(TAG, "denominator=%" PRIu32 " is out of range [%ld, %ld] step=%" PRIu32,
+                 req_fps, (long)qdesc.number.minimum, (long)qdesc.number.maximum, qdesc.number.step);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    {
+        esp_err_t set_ret;
+        bool fps_locked = false;
+
+        /* Serialize hardware sensor FPS writes (and ISP FPS notifications
+         * when enabled) under video->mutex so concurrent S_PARM callers
+         * cannot interleave hardware commits or overwrite the notify slot. */
+        if (video->mutex) {
+            xSemaphoreTake(video->mutex, portMAX_DELAY);
+            fps_locked = true;
+        }
+        set_ret = esp_cam_sensor_set_para_value(common->cam.sensor, ESP_CAM_SENSOR_FPS,
+                                                &req_fps, sizeof(req_fps));
+        if (set_ret != ESP_OK) {
+            ESP_LOGE(TAG, "failed to set sensor FPS");
+#if CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER
+            /* Partial VTS writes can change or unknown the window even
+             * though S_PARM still returns this error. */
+            if (fps_locked) {
+                esp_video_isp_pipeline_notify_hw_timing_stale_locked(video);
+            } else {
+                esp_video_isp_pipeline_notify_hw_timing_stale(video);
+            }
+#endif
+            if (fps_locked) {
+                xSemaphoreGive(video->mutex);
+            }
+            return set_ret;
+        }
+#if CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER && ESP_VIDEO_FPS_CTRL_HW_ENABLED && CONFIG_ESP_VIDEO_TEST_HOOKS
+        esp_video_isp_pipeline_test_stall_after_ipa_hw_write();
+#endif
+        param->skip_frames = 0;
+        param->skip_count = 0;
+#if CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER
+        if (fps_locked) {
+            esp_video_isp_pipeline_notify_hw_fps_changed_locked(video, req_fps);
+        } else {
+            esp_video_isp_pipeline_notify_hw_fps_changed(video, req_fps);
+        }
+#endif
+        if (fps_locked) {
+            xSemaphoreGive(video->mutex);
+        }
+    }
+    ESP_LOGD(TAG, "hardware FPS=%" PRIu32, req_fps);
+    return ESP_OK;
+}
+#endif /* ESP_VIDEO_FPS_CTRL_HW_ENABLED */
+
+#if ESP_VIDEO_FPS_CTRL_SW_ENABLED
+static esp_err_t common_video_set_parm_sw(esp_video_device_common_t *common,
+        struct esp_video_param *param, uint32_t req_fps)
+{
+    const esp_cam_sensor_format_t *sensor_format = common->sensor_format;
+
+    if (!sensor_format || sensor_format->fps == 0 ||
+            (req_fps > sensor_format->fps) || (sensor_format->fps % req_fps != 0)) {
+        ESP_LOGE(TAG, "denominator=%" PRIu32 " is invalid", req_fps);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    param->skip_frames = sensor_format->fps / req_fps;
+    param->skip_count = 0;
+    ESP_LOGD(TAG, "skip_frames=%d", param->skip_frames);
+
+    return ESP_OK;
+}
+#endif /* ESP_VIDEO_FPS_CTRL_SW_ENABLED */
+
 static esp_err_t common_video_set_parm(struct esp_video *video, struct v4l2_streamparm *stream_parm, struct esp_video_stream *stream)
 {
     esp_video_device_common_t *common = VIDEO_DEVICE_COMMON(video);
     struct v4l2_captureparm *cp = &stream_parm->parm.capture;
     struct esp_video_param *param = &stream->param;
-    const esp_cam_sensor_format_t *sensor_format = common->sensor_format;
+    uint32_t req_fps = cp->timeperframe.denominator;
 
     if (!common->cam.sensor) {
         return ESP_ERR_NOT_SUPPORTED;
@@ -809,29 +1039,65 @@ static esp_err_t common_video_set_parm(struct esp_video *video, struct v4l2_stre
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (cp->timeperframe.denominator == 0) {
-        ESP_LOGE(TAG, "denominator=%" PRIu32 " is invalid", cp->timeperframe.denominator);
+    if (req_fps == 0) {
+        ESP_LOGE(TAG, "denominator=%" PRIu32 " is invalid", req_fps);
         return ESP_ERR_INVALID_ARG;
     }
 
-    if ((cp->timeperframe.denominator > sensor_format->fps) ||
-            (sensor_format->fps % cp->timeperframe.denominator != 0)) {
-        ESP_LOGE(TAG, "denominator=%" PRIu32 " is invalid", cp->timeperframe.denominator);
-        return ESP_ERR_INVALID_ARG;
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && ESP_VIDEO_FPS_CTRL_SW_ENABLED
+    if (common->fps_ctrl_mode == ESP_VIDEO_FPS_CTRL_HW_SENSOR) {
+        return common_video_set_parm_hw(video, common, param, req_fps);
     }
+    return common_video_set_parm_sw(common, param, req_fps);
+#elif ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    return common_video_set_parm_hw(video, common, param, req_fps);
+#else
+    return common_video_set_parm_sw(common, param, req_fps);
+#endif
+}
 
-    param->skip_frames = sensor_format->fps / cp->timeperframe.denominator;
-    ESP_LOGD(TAG, "skip_frames=%d", param->skip_frames);
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED
+static esp_err_t common_video_get_parm_hw(esp_video_device_common_t *common, struct v4l2_captureparm *cp)
+{
+    esp_cam_sensor_param_desc_t qdesc = {
+        .id = ESP_CAM_SENSOR_FPS,
+    };
+    uint32_t cur_fps = 0;
 
+    if (esp_cam_sensor_query_para_desc(common->cam.sensor, &qdesc) != ESP_OK ||
+            qdesc.type != ESP_CAM_SENSOR_PARAM_TYPE_NUMBER) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    ESP_RETURN_ON_ERROR(esp_cam_sensor_get_para_value(common->cam.sensor, ESP_CAM_SENSOR_FPS,
+                        &cur_fps, sizeof(cur_fps)), TAG, "failed to get sensor FPS");
+    cp->timeperframe.denominator = cur_fps;
     return ESP_OK;
 }
+#endif /* ESP_VIDEO_FPS_CTRL_HW_ENABLED */
+
+#if ESP_VIDEO_FPS_CTRL_SW_ENABLED
+static esp_err_t common_video_get_parm_sw(esp_video_device_common_t *common,
+        struct v4l2_captureparm *cp, struct esp_video_stream *stream)
+{
+    struct esp_video_param *param = &stream->param;
+    const esp_cam_sensor_format_t *sensor_format = common->sensor_format;
+
+    if (!sensor_format) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    cp->timeperframe.denominator = sensor_format->fps;
+    if (param->skip_frames > 1) {
+        cp->timeperframe.denominator /= param->skip_frames;
+    }
+    return ESP_OK;
+}
+#endif /* ESP_VIDEO_FPS_CTRL_SW_ENABLED */
 
 static esp_err_t common_video_get_parm(struct esp_video *video, struct v4l2_streamparm *stream_parm, struct esp_video_stream *stream)
 {
     esp_video_device_common_t *common = VIDEO_DEVICE_COMMON(video);
     struct v4l2_captureparm *cp = &stream_parm->parm.capture;
-    struct esp_video_param *param = &stream->param;
-    const esp_cam_sensor_format_t *sensor_format = common->sensor_format;
 
     if (!common->cam.sensor) {
         return ESP_ERR_NOT_SUPPORTED;
@@ -839,12 +1105,18 @@ static esp_err_t common_video_get_parm(struct esp_video *video, struct v4l2_stre
 
     cp->capability |= V4L2_CAP_TIMEPERFRAME;
     cp->timeperframe.numerator = 1;
-    cp->timeperframe.denominator = sensor_format->fps;
-    if (param->skip_frames > 0) {
-        cp->timeperframe.denominator /= param->skip_frames;
-    }
 
-    return ESP_OK;
+#if ESP_VIDEO_FPS_CTRL_HW_ENABLED && ESP_VIDEO_FPS_CTRL_SW_ENABLED
+    if (common->fps_ctrl_mode == ESP_VIDEO_FPS_CTRL_HW_SENSOR) {
+        return common_video_get_parm_hw(common, cp);
+    }
+    return common_video_get_parm_sw(common, cp, stream);
+#elif ESP_VIDEO_FPS_CTRL_HW_ENABLED
+    (void)stream;
+    return common_video_get_parm_hw(common, cp);
+#else
+    return common_video_get_parm_sw(common, cp, stream);
+#endif
 }
 
 static esp_err_t common_video_set_selection(struct esp_video *video, struct v4l2_selection *selection)
@@ -1011,9 +1283,14 @@ esp_err_t esp_video_device_common_create(const esp_video_device_common_config_t 
     common->mem_caps = config->mem_caps;
     common->buf_alignment = buf_alignment;
     common->sensor_format = config->cam.sensor->cur_format;
+    common->fps_ctrl_mode = resolve_device_fps_ctrl_mode(config->cam.sensor);
     common->use_backup_element = config->use_backup_element;
     common->backup_element = NULL;
     common->priv = config->priv;
+
+    ESP_LOGI(TAG, "video device %s FPS control mode: %s",
+             config->name,
+             common->fps_ctrl_mode == ESP_VIDEO_FPS_CTRL_HW_SENSOR ? "hardware" : "software skip");
 
     *common_ret = common;
 

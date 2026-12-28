@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: ESPRESSIF MIT
  */
@@ -23,6 +23,7 @@ struct control_map {
     uint32_t esp_cam_priv_id;
     uint32_t v4l2_id;
     const char *name;
+    uint32_t flags;
 };
 
 struct cam_ctrl_ops {
@@ -173,6 +174,7 @@ static esp_err_t fill_query_ext_ctrl(struct v4l2_query_ext_ctrl *qctrl, const ch
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+    qctrl->flags = 0;
     return ESP_OK;
 }
 
@@ -182,6 +184,14 @@ static esp_err_t fill_query_ext_ctrl(struct v4l2_query_ext_ctrl *qctrl, const ch
         .esp_cam_priv_id = (_priv_id), \
         .v4l2_id = (_v4l2_id), \
         .name = (_ctrl_name), \
+    },
+
+#define CAM_CTRL_MAP_RO(_priv_id, _v4l2_id, _ctrl_name) \
+    { \
+        .esp_cam_priv_id = (_priv_id), \
+        .v4l2_id = (_v4l2_id), \
+        .name = (_ctrl_name), \
+        .flags = V4L2_CTRL_FLAG_READ_ONLY, \
     },
 
 #define CAM_SUBSYS_ENTRY(prefix, enumerable_flag) \
@@ -542,6 +552,8 @@ static esp_err_t fill_query_ext_ctrl(struct v4l2_query_ext_ctrl *qctrl, const ch
     CAM_CTRL_MAP(ESP_CAM_SENSOR_AE_LEVEL, V4L2_CID_CAMERA_AE_LEVEL, "AE Target Level") \
     CAM_CTRL_MAP(ESP_CAM_SENSOR_GROUP_EXP_GAIN, V4L2_CID_CAMERA_GROUP, "Group Operation") \
     CAM_CTRL_MAP(ESP_CAM_SENSOR_EXPOSURE_US, V4L2_CID_EXPOSURE_ABSOLUTE, "Exposure Time, Absolute") \
+    CAM_CTRL_MAP_RO(ESP_CAM_SENSOR_FULL_MAX_EXPOSURE_VAL, V4L2_CID_CAMERA_FULL_MAX_EXPOSURE, "Full-Rate Max Exposure") \
+    CAM_CTRL_MAP_RO(ESP_CAM_SENSOR_FRAME_TIME_US, V4L2_CID_CAMERA_FRAME_TIME_US, "Sensor Frame Time") \
     CAM_CTRL_MAP(ESP_CAM_SENSOR_JPEG_QUALITY, V4L2_CID_JPEG_COMPRESSION_QUALITY, "Compression Quality") \
     CAM_CTRL_MAP(ESP_CAM_SENSOR_3A_LOCK, V4L2_CID_3A_LOCK, "3A Lock") \
     CAM_CTRL_MAP(ESP_CAM_SENSOR_FLASH_LED, V4L2_CID_FLASH_LED_MODE, "LED Mode") \
@@ -821,6 +833,11 @@ esp_err_t esp_video_cam_set_ext_ctrls(esp_video_cam_t *cam, const struct v4l2_ex
                 break;
             }
 
+            if (map->flags & V4L2_CTRL_FLAG_READ_ONLY) {
+                ESP_LOGE(TAG, "ctrl id=%" PRIx32 " is read-only", ctrl->id);
+                ret = ESP_ERR_NOT_SUPPORTED;
+                break;
+            }
             ret = subsys->ops->set(cam, map, ctrl);
         }
         if (ret != ESP_OK) {
@@ -882,6 +899,7 @@ esp_err_t esp_video_cam_get_ext_ctrls(esp_video_cam_t *cam, struct v4l2_ext_cont
  */
 esp_err_t esp_video_cam_query_ext_ctrls(esp_video_cam_t *cam, struct v4l2_query_ext_ctrl *qctrl)
 {
+    esp_err_t ret;
     const struct control_map *map;
     const struct cam_ctrl_subsys *subsys;
 
@@ -904,7 +922,11 @@ esp_err_t esp_video_cam_query_ext_ctrls(esp_video_cam_t *cam, struct v4l2_query_
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    return subsys->ops->query(cam, map, qctrl);
+    ret = subsys->ops->query(cam, map, qctrl);
+    if (ret == ESP_OK) {
+        qctrl->flags |= map->flags;
+    }
+    return ret;
 }
 
 /**
