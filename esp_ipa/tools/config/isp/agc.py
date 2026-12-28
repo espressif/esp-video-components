@@ -59,6 +59,32 @@ class ipa_unit_agc_c(ipa_unit_c):
             fixed_exposure_time = getattr(exp, 'fixed_exposure_time', 0)
             if gain_only and not fixed_exposure_time:
                 raise fatal_error('exposure.fixed_exposure_time is required when gain_only is true')
+
+            ss = getattr(obj, 'slow_shutter', None)
+            if ss is None:
+                ss_enable = False
+                ss_low_fps = 0
+                ss_gain_enter = 0.0
+                ss_gain_exit = 0.0
+                ss_debounce = 2
+            else:
+                ss_enable = bool(getattr(ss, 'enable', False))
+                ss_low_fps = int(getattr(ss, 'low_fps', 0))
+                ss_gain_enter = float(getattr(ss, 'gain_enter', 0.0))
+                ss_gain_exit = float(getattr(ss, 'gain_exit', 0.0))
+                ss_debounce = int(getattr(ss, 'debounce_frames', 2))
+                if ss_enable:
+                    if gain_only:
+                        raise fatal_error('slow_shutter.enable cannot be used with gain_only')
+                    if ss_low_fps < 1:
+                        raise fatal_error('slow_shutter.low_fps must be >= 1 when enable is true')
+                    if not (ss_gain_exit > 0):
+                        raise fatal_error('slow_shutter.gain_exit must be > 0')
+                    if ss_gain_enter <= ss_gain_exit:
+                        raise fatal_error('slow_shutter.gain_enter must be > gain_exit')
+                    if ss_debounce < 1 or ss_debounce > 255:
+                        raise fatal_error('slow_shutter.debounce_frames must be in [1, 255]')
+
             exposure_text = (f'''
                 .exposure_frame_delay = {exp.frame_delay},
                 .exposure_adjust_delay = {exp.adjust_delay},
@@ -71,6 +97,13 @@ class ipa_unit_agc_c(ipa_unit_c):
                 .ac_freq = {af_freq},
                 .gain_only = {'true' if gain_only else 'false'},
                 .fixed_exposure_time = {int(fixed_exposure_time)},
+                .slow_shutter = {{
+                    .enable = {'true' if ss_enable else 'false'},
+                    .low_fps = {ss_low_fps},
+                    .gain_enter = {ss_gain_enter}f,
+                    .gain_exit = {ss_gain_exit}f,
+                    .debounce_frames = {ss_debounce},
+                }},
                 ''')
 
             return exposure_text
@@ -207,7 +240,7 @@ class ipa_unit_agc_c(ipa_unit_c):
                 static const esp_ipa_agc_luma_pwl_t s_ipa_agc_luma_pwl_{name}[] = {{{pwl_entries}
                 }};''')
             luma_pwl_fields = (f'''
-                .luma_pwl_enable = {"true" if pwl_enable else "false"},
+                .luma_pwl_enable = {'true' if pwl_enable else 'false'},
                 .luma_pwl = s_ipa_agc_luma_pwl_{name},
                 .luma_pwl_size = ARRAY_SIZE(s_ipa_agc_luma_pwl_{name}),''')
 

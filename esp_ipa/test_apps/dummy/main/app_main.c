@@ -3424,6 +3424,2404 @@ TEST_CASE("AGC gain_only mode only adjusts gain", "[IPA][AGC]")
     TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
 }
 
+/*
+ * slow_shutter is off when the JSON omits it. Enabling it switches FPS once
+ * exposure is at the anti-flicker max and gain stays at gain_enter, ramps
+ * exposure by one step after the sensor max grows, then returns to full FPS.
+ */
+TEST_CASE("AGC slow shutter enters, ramps exposure, and exits", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t step = 10000;
+    const uint32_t low_fps = 20;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+    TEST_ASSERT_FALSE(base->agc->slow_shutter.enable);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 4.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = 30;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    /* gain_only and slow_shutter cannot be combined. */
+    agc.gain_only = true;
+    agc.fixed_exposure_time = full_max;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+    handle = NULL;
+    agc.gain_only = false;
+    agc.fixed_exposure_time = 0;
+
+    /* Direct C config: a non-positive gain_exit never becomes reachable after down-shift. */
+    agc.slow_shutter.gain_exit = 0.0f;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+    handle = NULL;
+    agc.slow_shutter.gain_exit = -1.0f;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+    handle = NULL;
+    agc.slow_shutter.gain_exit = 2.0f;
+
+    memset(&metadata, 0, sizeof(metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    /* Frame 1: debounce count 1, no FPS request. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+    /* Frame 2: debounce satisfied, request low_fps. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+
+    /* Low-tier VTS raises the sensor max. Exposure advances by one step on Frame 3. */
+    sensor.max_exposure = low_max;
+    sensor.cur_fps = low_fps;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ET, metadata.flags & IPA_METADATA_FLAGS_ET);
+    TEST_ASSERT_EQUAL_UINT32(full_max + step, metadata.exposure);
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+    /* Save state in low-FPS tier (20 FPS, 40 ms), then wake from 30 FPS mode
+     * and restore before STREAMON: metadata must publish low_fps alongside ET/GN. */
+    {
+        esp_ipa_state_t *snap = calloc(1, sizeof(*snap));
+        esp_ipa_pipeline_handle_t wake_pipe = NULL;
+        esp_ipa_metadata_t wake_meta = {0};
+        esp_ipa_sensor_t wake_sensor = sensor;
+
+        TEST_ASSERT_NOT_NULL(snap);
+        TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+        TEST_ASSERT_EQUAL_UINT8(1, snap->agc.slow_shutter_low);
+        TEST_ASSERT_EQUAL_UINT32(full_max + step, snap->agc.applied_exposure);
+
+        /* Sensor wakes up at 30 FPS with full-rate max_exposure (30 ms). */
+        wake_sensor.cur_fps = 30;
+        wake_sensor.max_fps = 30;
+        wake_sensor.max_exposure = full_max;
+        wake_sensor.full_max_exposure = full_max;
+        wake_sensor.cur_exposure = full_max;
+        wake_sensor.cur_gain = 1.0f;
+
+        TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &wake_pipe));
+        TEST_ESP_OK(esp_ipa_pipeline_init(wake_pipe, &wake_sensor, &wake_meta));
+        memset(&wake_meta, 0, sizeof(wake_meta));
+        TEST_ESP_OK(esp_ipa_pipeline_set_state(wake_pipe, snap, &wake_sensor, &wake_meta));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS | IPA_METADATA_FLAGS_ET | IPA_METADATA_FLAGS_GN,
+                                wake_meta.flags & (IPA_METADATA_FLAGS_FPS | IPA_METADATA_FLAGS_ET | IPA_METADATA_FLAGS_GN));
+        TEST_ASSERT_EQUAL_UINT32(low_fps, wake_meta.fps);
+        TEST_ASSERT_EQUAL_UINT32(full_max + step, wake_meta.exposure);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, snap->agc.prev_gain, wake_meta.gain);
+
+        /* Reject restoring a low-FPS snapshot when the target mode cannot enter low_fps. */
+        wake_sensor.max_fps = low_fps;
+        wake_sensor.cur_fps = low_fps;
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                          esp_ipa_pipeline_set_state(wake_pipe, snap, &wake_sensor, &wake_meta));
+
+        TEST_ESP_OK(esp_ipa_pipeline_destroy(wake_pipe));
+        free(snap);
+    }
+
+    /* Start at 20 FPS, 40 ms, 1.25x (geq ≈ 1.67 <= gain_exit=2.0) with stable luma.
+     * Feed back applied ET/GN each frame: AGC must actively pull exposure back to
+     * 30 ms with equivalent compensation gain, then emit 30 FPS exactly once.
+     * Also cover the case where the first S_PARM fails (cur_fps stays 20) and
+     * the retry on the next frame succeeds. */
+    sensor.cur_exposure = full_max + step;
+    sensor.cur_gain = 1.25f;
+    uint32_t fps_switch_count = 0;
+    bool fps_request_seen = false;
+    bool fps_retry_tested = false;
+    for (int f = 0; f < 10; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (f == 0) {
+            TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ET | IPA_METADATA_FLAGS_GN,
+                                    metadata.flags & (IPA_METADATA_FLAGS_ET | IPA_METADATA_FLAGS_GN));
+            TEST_ASSERT_EQUAL_UINT32(full_max, metadata.exposure);
+            TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.25f * 40000.0f / 30000.0f, metadata.gain);
+            TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_LESS_OR_EQUAL_UINT32(full_max, metadata.exposure);
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(sensor.max_fps, metadata.fps);
+            if (!fps_request_seen) {
+                /* First up-shift request: simulate ioctl failure by leaving
+                 * cur_fps at low_fps. AGC must retry on the next frame. */
+                fps_request_seen = true;
+            } else if (!fps_retry_tested) {
+                /* Retry succeeded: sensor now reports full FPS. */
+                fps_retry_tested = true;
+                sensor.cur_fps = metadata.fps;
+                sensor.max_exposure = full_max;
+                fps_switch_count++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, fps_switch_count);
+    TEST_ASSERT_TRUE(fps_retry_tested);
+
+    /* Mirror scenario: down-shift write failure then retry succeeds.
+     * Re-enter conditions: gain ≥ gain_enter and exposure near max. */
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = full_max;
+    sensor.max_exposure = full_max;
+    sensor.cur_fps = sensor.max_fps;
+    bool down_request_seen = false;
+    bool down_retry_tested = false;
+    for (int f = 0; f < 12; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            if (!down_request_seen) {
+                /* First down-shift request: simulate ioctl failure. */
+                down_request_seen = true;
+            } else if (!down_retry_tested) {
+                /* Retry succeeded: sensor now reports low FPS. */
+                down_retry_tested = true;
+                sensor.cur_fps = metadata.fps;
+                sensor.max_exposure = low_max;
+            }
+        }
+    }
+    TEST_ASSERT_TRUE(down_retry_tested);
+
+    /* PART mode short exposure (< 10 ms anti-flicker step) with gain at 1.0x:
+     * a 4 ms -> 2 ms step must not be dropped by dedup or clamped back to 10 ms. */
+    agc.dec_gain_ratio = 1.0f;
+    sensor.cur_exposure = 4000;
+    sensor.cur_gain = 1.0f;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 200;
+    }
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ET, metadata.flags & IPA_METADATA_FLAGS_ET);
+    TEST_ASSERT_UINT32_WITHIN(sensor.step_exposure, 2000, metadata.exposure);
+    sensor.cur_exposure = metadata.exposure;
+    if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+        sensor.cur_gain = metadata.gain;
+    }
+
+    /* Short ET (~1992 µs) is valid PART line-step; with luma back in hold and
+     * geq << gain_exit, exit must not require the 10 ms AF grid floor. */
+    {
+        const uint32_t short_et = sensor.cur_exposure;
+        bool short_up_seen = false;
+
+        TEST_ASSERT_UINT32_WITHIN(sensor.step_exposure, 2000, short_et);
+        TEST_ASSERT_TRUE(short_et < step); /* below 50 Hz AF half-period */
+        sensor.cur_gain = 1.0f;
+        for (int j = 0; j < ISP_AE_REGIONS; j++) {
+            stats.ae_stats[j].luminance = 100;
+        }
+        for (int f = 0; f < 6; f++) {
+            metadata.flags = 0;
+            TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+            if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+                /* Stay near 2 ms; must not be yanked to the 10 ms AF min. */
+                TEST_ASSERT_UINT32_WITHIN(sensor.step_exposure * 2, short_et, metadata.exposure);
+                sensor.cur_exposure = metadata.exposure;
+            }
+            if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+                sensor.cur_gain = metadata.gain;
+            }
+            if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+                TEST_ASSERT_EQUAL_UINT32(sensor.max_fps, metadata.fps);
+                sensor.cur_fps = metadata.fps;
+                sensor.max_exposure = full_max;
+                short_up_seen = true;
+                TEST_ASSERT_UINT32_WITHIN(sensor.step_exposure * 2, short_et, sensor.cur_exposure);
+                break;
+            }
+        }
+        TEST_ASSERT_TRUE(short_up_seen);
+    }
+
+    /* Sub-period max exposure cap (5 ms at 50 Hz):
+     * 1) In FULL anti-flicker mode, 5 ms has no valid 10 ms anti-flicker grid point,
+     *    so S_MAX_EXPOSURE must reject it and preserve the previous max_exposure.
+     * 2) In PART mode, 5 ms is valid on sensor line steps (4992 us at 24 us step);
+     *    G_MAX_EXPOSURE reflects it, and across 30 -> 20 FPS and luma changes
+     *    every applied exposure remains <= 5 ms. */
+    {
+        uint32_t cap_5ms = 5000 / sensor.step_exposure * sensor.step_exposure; /* 4992 us */
+        uint32_t read_max = 0;
+
+        sensor.cur_fps = 30;
+        sensor.max_fps = 30;
+        sensor.max_exposure = full_max;
+        sensor.full_max_exposure = full_max;
+        sensor.cur_exposure = 10000;
+        sensor.cur_gain = 1.0f;
+
+        agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_FULL;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                          esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MAX_EXPOSURE, &cap_5ms));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MAX_EXPOSURE, &read_max));
+        TEST_ASSERT_EQUAL_UINT32(full_max, read_max);
+
+        agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MAX_EXPOSURE, &cap_5ms));
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MAX_EXPOSURE, &read_max));
+        TEST_ASSERT_EQUAL_UINT32(cap_5ms, read_max);
+
+        /* Sweep dark (luma=30), stable (luma=100), and bright (luma=200) across 30 -> 20 FPS. */
+        const uint8_t luma_seq[] = {30, 30, 30, 30, 100, 100, 200, 200, 30, 30};
+        for (size_t s = 0; s < sizeof(luma_seq) / sizeof(luma_seq[0]); s++) {
+            for (int j = 0; j < ISP_AE_REGIONS; j++) {
+                stats.ae_stats[j].luminance = luma_seq[s];
+            }
+            metadata.flags = 0;
+            TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+            if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+                sensor.cur_fps = metadata.fps;
+                sensor.max_exposure = (metadata.fps == low_fps) ? low_max : full_max;
+            }
+            if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+                TEST_ASSERT_LESS_OR_EQUAL_UINT32(cap_5ms, metadata.exposure);
+                sensor.cur_exposure = metadata.exposure;
+            }
+            if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+                sensor.cur_gain = metadata.gain;
+            }
+            TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MAX_EXPOSURE, &read_max));
+            TEST_ASSERT_EQUAL_UINT32(cap_5ms, read_max);
+            TEST_ASSERT_LESS_OR_EQUAL_UINT32(cap_5ms, sensor.cur_exposure);
+        }
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * After AGC requests 20 FPS, keep request confirmation and the settle frame.
+ * A delayed ET still at 13999 µs for two frames must not upshift. Resetting
+ * slow shutter on that self-notify (as a hardware FPS ioctl would) clears
+ * settle and lets the second 13999 µs frame request 30 FPS. The confirm path
+ * holds 20 FPS on that frame, then still holds 20 FPS when ET reads 19999 µs.
+ */
+TEST_CASE("AGC self FPS notify keeps settle so delayed ET cannot upshift", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    const uint32_t max_fps = 30;
+    const uint32_t stale_et = 13999;
+    const uint32_t later_et = 19999;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 3;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 4.0f;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 4.0f;
+    sensor.max_fps = max_fps;
+    sensor.cur_fps = max_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+
+    /* Bug path: reset after the AGC downshift, then two frames at 13999 µs. */
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    {
+        bool down_seen = false;
+
+        for (int f = 0; f < 12; f++) {
+            metadata.flags = 0;
+            TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+            if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+                TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+                down_seen = true;
+                break;
+            }
+        }
+        TEST_ASSERT_TRUE(down_seen);
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_RESET_SLOW_SHUTTER, NULL));
+        sensor.cur_fps = low_fps;
+        sensor.max_exposure = low_max;
+        sensor.cur_exposure = stale_et;
+        sensor.cur_gain = 4.0f;
+
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+        TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+    }
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+    handle = NULL;
+
+    /* Confirm path: same delayed ET, no reset. Frame 2 stays 20 FPS; frame 3
+     * reads 19999 µs and still stays 20 FPS. */
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.cur_gain = 4.0f;
+    sensor.cur_fps = max_fps;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    {
+        bool down_seen = false;
+
+        for (int f = 0; f < 12; f++) {
+            metadata.flags = 0;
+            TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+            if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+                TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+                down_seen = true;
+                break;
+            }
+        }
+        TEST_ASSERT_TRUE(down_seen);
+        sensor.cur_fps = low_fps;
+        sensor.max_exposure = low_max;
+        sensor.cur_exposure = stale_et;
+        sensor.cur_gain = 4.0f;
+
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+        sensor.cur_exposure = later_et;
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+        /* Manual full-FPS switch rematches the tier on the next process. */
+        TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_RESET_SLOW_SHUTTER, NULL));
+        sensor.cur_fps = max_fps;
+        sensor.max_exposure = full_max;
+        sensor.cur_exposure = full_max;
+        sensor.cur_gain = 4.0f;
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        {
+            esp_ipa_state_t *snap = calloc(1, sizeof(*snap));
+
+            TEST_ASSERT_NOT_NULL(snap);
+            TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+            TEST_ASSERT_EQUAL_UINT8(0, snap->agc.slow_shutter_low);
+            free(snap);
+        }
+    }
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * A pending ESP_IPA_AGC_S_RESET_SLOW_SHUTTER must be cleared by state_set().
+ * Otherwise the next process() resets ss_settle and ss_fps_requested, letting
+ * a restored low-FPS tier immediately exit on the first settle frame.
+ */
+TEST_CASE("AGC state_set clears pending slow shutter reset", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t src = NULL;
+    esp_ipa_pipeline_handle_t dst = NULL;
+    esp_ipa_state_t *snap = NULL;
+    esp_ipa_state_t *after = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    const uint32_t full_fps = 30;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_FULL;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 1;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 1000;
+    sensor.step_exposure = 100;
+    sensor.max_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 4.0f;
+    sensor.max_fps = full_fps;
+    sensor.cur_fps = full_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &src));
+    TEST_ESP_OK(esp_ipa_pipeline_init(src, &sensor, &metadata));
+
+    /* Drive src into the low-FPS tier and capture a low-FPS state snapshot. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(src, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+
+    sensor.cur_fps = low_fps;
+    sensor.max_exposure = low_max;
+    sensor.cur_exposure = 40000;
+    sensor.cur_gain = 4.0f;
+    snap = calloc(1, sizeof(*snap));
+    after = calloc(1, sizeof(*after));
+    TEST_ASSERT_NOT_NULL(snap);
+    TEST_ASSERT_NOT_NULL(after);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(src, &sensor, snap));
+    TEST_ASSERT_EQUAL_UINT8(1, snap->agc.slow_shutter_low);
+
+    /* Init dst at full FPS, arm a pending reset, then restore the low-FPS state. */
+    sensor.cur_fps = full_fps;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.cur_gain = 1.0f;
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &dst));
+    TEST_ESP_OK(esp_ipa_pipeline_init(dst, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(dst, ESP_IPA_AGC_S_RESET_SLOW_SHUTTER, NULL));
+
+    memset(&metadata, 0, sizeof(metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_set_state(dst, snap, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+
+    /* First frame after restore is at low_fps with exposure/gain that would
+     * immediately satisfy gain_exit (debounce_frames = 1). Settle must hold
+     * for one frame instead of being cleared by the stale reset flag. */
+    sensor.cur_fps = low_fps;
+    sensor.max_exposure = low_max;
+    sensor.cur_exposure = 20000;
+    sensor.cur_gain = 1.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(dst, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(dst, &sensor, after));
+    TEST_ASSERT_EQUAL_UINT8(1, after->agc.slow_shutter_low);
+
+    /* Next frame after settle completes: exit to full_fps normally. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(dst, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(full_fps, metadata.fps);
+
+    free(after);
+    free(snap);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(dst));
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(src));
+}
+
+/*
+ * When sensor VTS timing is unknown (cur_fps == 0 with max_fps > 0), AGC must
+ * hold its slow-shutter tier, avoid issuing FPS switches, and defer any
+ * pending slow-shutter reset until cur_fps becomes known again.
+ */
+TEST_CASE("AGC slow shutter holds tier while sensor cur_fps is unknown", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_state_t *snap = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    const uint32_t full_fps = 30;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_FULL;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 1;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 1000;
+    sensor.step_exposure = 100;
+    sensor.max_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 4.0f;
+    sensor.max_fps = full_fps;
+    sensor.cur_fps = 0;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    snap = calloc(1, sizeof(*snap));
+    TEST_ASSERT_NOT_NULL(snap);
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    /* Unknown cur_fps at full exposure + high gain must not request low_fps. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+    /* Recover cur_fps -> enter low_fps normally. */
+    sensor.cur_fps = full_fps;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+
+    /* Confirm low_fps, then arm a slow-shutter reset while cur_fps goes unknown. */
+    sensor.cur_fps = low_fps;
+    sensor.max_exposure = low_max;
+    sensor.cur_exposure = 40000;
+    sensor.cur_gain = 4.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_RESET_SLOW_SHUTTER, NULL));
+    sensor.cur_fps = 0;
+    sensor.cur_exposure = 20000;
+    sensor.cur_gain = 1.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+    TEST_ASSERT_EQUAL_UINT8(1, snap->agc.slow_shutter_low);
+
+    /* Once cur_fps recovers at full_fps, the deferred reset rematches to full. */
+    sensor.cur_fps = full_fps;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.cur_gain = 2.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+    TEST_ASSERT_EQUAL_UINT8(0, snap->agc.slow_shutter_low);
+
+    free(snap);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * A min exposure that fits the low-FPS window but empties the full-rate window
+ * must be rejected. Otherwise full_max_exposure would be filled with the low
+ * max and gain_exit would spuriously request full FPS.
+ */
+TEST_CASE("AGC slow shutter rejects min above full-rate max", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    /* Writable: Linux dummy builds ioctl args as void * (-Werror=discarded-qualifiers). */
+    uint32_t bad_min = 35000;
+    /*
+     * 19992 is 24 µs-aligned and below the 50 Hz PART 10 ms grid point at 20000.
+     * S_MIN stores the request; G_MIN returns the AF-aligned effective floor (20000).
+     * 20000 itself ceil-aligns to 20016 then to 30000 on that grid.
+     */
+    uint32_t ok_min = 19992;
+    const uint32_t ok_min_aligned = 20000;
+    uint32_t read_min = 0;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 4.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = 30;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+
+    sensor.max_exposure = low_max;
+    sensor.cur_fps = low_fps;
+    sensor.cur_exposure = 40000;
+    sensor.cur_gain = 1.0f;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &bad_min));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MIN_EXPOSURE, &read_min));
+    TEST_ASSERT_LESS_THAN_UINT32(bad_min, read_min);
+
+    /* Even with geq meeting gain_exit, do not request full FPS after a rejected floor. */
+    for (int f = 0; f < 4; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &ok_min));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MIN_EXPOSURE, &read_min));
+    TEST_ASSERT_EQUAL_UINT32(ok_min_aligned, read_min);
+
+    /* Pull exposure into the full-rate window, then up-shift should be allowed. */
+    sensor.cur_exposure = full_max;
+    sensor.cur_gain = 1.25f;
+    bool up_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(sensor.max_fps, metadata.fps);
+            up_seen = true;
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = full_max;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * PART: an app floor that leaves both the full-rate line-step window and the
+ * low-FPS AF grid non-empty must not clear full_window_valid. Otherwise
+ * gain_exit never runs (e.g. 60 fps 14976–16512 vs 20 fps AF 20000–40000).
+ */
+TEST_CASE("AGC PART slow shutter exits when full line window below low AF min", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    esp_ipa_state_t *snap = NULL;
+    const uint32_t full_max = 16512; /* 24 µs aligned; AF grid empty at 60 fps */
+    const uint32_t low_max = 40000;
+    const uint32_t low_fps = 20;
+    const uint32_t max_fps = 60;
+    uint32_t app_min = 14976; /* 24 µs aligned; AF-aligns to 20000 on the low tier */
+    uint32_t read_min = 0;
+    bool up_seen = false;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = max_fps;
+    sensor.cur_fps = max_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &app_min));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MIN_EXPOSURE, &read_min));
+    TEST_ASSERT_EQUAL_UINT32(app_min, read_min);
+
+    /* Dark + high gain: enter low FPS. */
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = full_max;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    /* Apply the low-FPS sensor range so the current tier picks up the AF grid. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+
+    /* Low-tier AF floor is 20000; app request stays 14976. */
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MIN_EXPOSURE, &read_min));
+    TEST_ASSERT_EQUAL_UINT32(20000, read_min);
+
+    snap = calloc(1, sizeof(*snap));
+    TEST_ASSERT_NOT_NULL(snap);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+    TEST_ASSERT_EQUAL_UINT8(1, snap->agc.slow_shutter_low);
+    TEST_ASSERT_EQUAL_UINT32(full_max, snap->agc.full_max_exposure);
+
+    /* Bright scene: pull into the 60 FPS line-step window, then drop luma on
+     * the exit frame so AE wants more light while FPS is requested. */
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = 20000;
+    sensor.cur_gain = 1.0f;
+
+    bool in_full_window = false;
+    for (int f = 0; f < 24 && !in_full_window; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_GREATER_OR_EQUAL_UINT32(app_min, metadata.exposure);
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (sensor.cur_exposure <= full_max) {
+            in_full_window = true;
+        }
+        TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    }
+    TEST_ASSERT_TRUE(in_full_window);
+
+    /* Debounce with stable luma, then luma 80 on the frame that completes exit. */
+    for (int f = 0; f < 8; f++) {
+        uint8_t luma = (f + 1 >= (int)agc.slow_shutter.debounce_frames) ? 80 : 100;
+        for (int j = 0; j < ISP_AE_REGIONS; j++) {
+            stats.ae_stats[j].luminance = luma;
+        }
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            float prev_gain = sensor.cur_gain;
+            uint32_t prev_exp = sensor.cur_exposure;
+
+            TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+            if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+                /* Must not replan against the low-FPS 40000 µs ceiling this frame. */
+                TEST_ASSERT_LESS_OR_EQUAL_UINT32(full_max, metadata.exposure);
+                TEST_ASSERT_GREATER_OR_EQUAL_UINT32(app_min, metadata.exposure);
+                TEST_ASSERT_NOT_EQUAL(low_max, metadata.exposure);
+                if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+                    /* GN tracks the clamped ET (product ≥ prior light within filter slack). */
+                    float prev_light = prev_gain * (float)prev_exp;
+                    float new_light = metadata.gain * (float)metadata.exposure;
+                    TEST_ASSERT_TRUE(new_light + 1.0f >= prev_light * 0.85f);
+                    sensor.cur_gain = metadata.gain;
+                }
+                sensor.cur_exposure = metadata.exposure;
+            } else {
+                TEST_ASSERT_LESS_OR_EQUAL_UINT32(full_max, sensor.cur_exposure);
+            }
+            TEST_ASSERT_GREATER_OR_EQUAL_UINT32(app_min, sensor.cur_exposure);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = full_max;
+            up_seen = true;
+            break;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_LESS_OR_EQUAL_UINT32(full_max, metadata.exposure);
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+
+    /* Apply the full-FPS sensor range so the current tier drops the AF floor. */
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MIN_EXPOSURE, &read_min));
+    TEST_ASSERT_EQUAL_UINT32(app_min, read_min);
+
+    free(snap);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * PART exit: consumer write/read truncates AF floor 20000 µs to 19999 µs on a
+ * 22 µs line (tline = step*1000). Membership must use that writable line, or
+ * gain_exit debounce stays cleared forever while luma is in hold.
+ */
+TEST_CASE("AGC PART exit tolerates full_min line-step readback", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    const uint32_t max_fps = 30;
+    /* Ceil-aligns onto the 50 Hz AF grid as full_min=20000. */
+    uint32_t app_min = 17996;
+    bool up_seen = false;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 22;
+    sensor.step_exposure = 22;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = max_fps;
+    sensor.cur_fps = max_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &app_min));
+
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = full_max;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+
+    /* Stable luma; geq meets gain_exit. Simulate write 20000 → read 19999. */
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = 19999;
+    sensor.cur_gain = 1.0f;
+
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            /* Same writable line as 20000; keep the truncated readback. */
+            if (metadata.exposure == 20000 || metadata.exposure == 19998) {
+                sensor.cur_exposure = 19999;
+            } else {
+                sensor.cur_exposure = metadata.exposure;
+            }
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * PART line-step full window (app 594–9900 clears the 50 Hz AF grid): a 17 µs
+ * shortfall (577 vs full_min 594) is a different writable line, so gain_exit
+ * must not finish debounce / request full FPS while readback stays at 577.
+ */
+TEST_CASE("AGC PART exit waits when below full_min by less than one line us", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 9900;
+    const uint32_t low_max = 40000;
+    const uint32_t low_fps = 20;
+    const uint32_t max_fps = 30;
+    uint32_t app_min = 594;
+    uint32_t app_max = 9900;
+    uint32_t read_min = 0;
+    bool up_seen = false;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 22;
+    sensor.step_exposure = 22;
+    sensor.max_exposure = 30000;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = 30000;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = max_fps;
+    sensor.cur_fps = max_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MAX_EXPOSURE, &app_max));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &app_min));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MIN_EXPOSURE, &read_min));
+    TEST_ASSERT_EQUAL_UINT32(app_min, read_min);
+
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = full_max;
+    sensor.max_exposure = full_max;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+
+    /* geq meets gain_exit but exposure is one writable line below full_min. */
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = 577;
+    sensor.cur_gain = 1.0f;
+
+    for (int f = 0; f < 6; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            /* Stay short of full_min so membership keeps failing. */
+            if (metadata.exposure >= app_min) {
+                sensor.cur_exposure = 577;
+            } else {
+                sensor.cur_exposure = metadata.exposure;
+            }
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_FALSE(up_seen);
+
+    /* Crossing onto the full_min writable line must still allow exit. */
+    sensor.cur_exposure = app_min;
+    sensor.cur_gain = 1.0f;
+    for (int f = 0; f < 6; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+static uint32_t isp_producer_exposure_readback_us(uint32_t us, uint32_t tline_ns);
+
+/*
+ * PART app window 580–9900 µs at SC2336 tline 22222 ns / step 22:
+ * 580 ceils to line-step 594 (line 27, readback 599). Line-26 readback 577
+ * shares a writable line with raw 580, so exit must wait for the aligned
+ * floor. ET takes three frames to apply; while readback stays 577 there
+ * must be no full-FPS request. After 599, debounce may up-shift.
+ */
+TEST_CASE("AGC PART exit waits for aligned app min line after delayed ET", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t tline_ns = 22222;
+    const uint32_t full_max = 9900;
+    const uint32_t low_max = 40000;
+    const uint32_t low_fps = 20;
+    const uint32_t max_fps = 30;
+    const uint32_t et_delay = 3;
+    uint32_t app_min = 580;
+    uint32_t app_max = 9900;
+    const uint32_t aligned_min = 594;
+    const uint32_t stale_read = isp_producer_exposure_readback_us(580, tline_ns);
+    const uint32_t aligned_read = isp_producer_exposure_readback_us(aligned_min, tline_ns);
+    uint32_t pending_et = 0;
+    uint32_t pending_left = 0;
+    bool saw_aligned_write = false;
+    bool up_seen = false;
+    int frames_at_stale = 0;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+    TEST_ASSERT_EQUAL_UINT32(577, stale_read);
+    TEST_ASSERT_EQUAL_UINT32(599, aligned_read);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = et_delay;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 22;
+    sensor.step_exposure = 22;
+    sensor.tline_ns = tline_ns;
+    sensor.max_exposure = 30000;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = 30000;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = max_fps;
+    sensor.cur_fps = max_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MAX_EXPOSURE, &app_max));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &app_min));
+
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = full_max;
+    sensor.max_exposure = full_max;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 16; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (pending_left > 0) {
+            pending_left--;
+            if (pending_left == 0) {
+                sensor.cur_exposure = isp_producer_exposure_readback_us(pending_et, tline_ns);
+            }
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            pending_et = metadata.exposure;
+            pending_left = et_delay;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    if (pending_left > 0) {
+        pending_left--;
+        if (pending_left == 0) {
+            sensor.cur_exposure = isp_producer_exposure_readback_us(pending_et, tline_ns);
+        }
+    }
+    if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+        pending_et = metadata.exposure;
+        pending_left = et_delay;
+    }
+
+    /* geq meets gain_exit; hardware still on line 26 until delayed ET lands. */
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = stale_read;
+    sensor.cur_gain = 1.0f;
+    pending_et = 0;
+    pending_left = 0;
+
+    for (int f = 0; f < 12; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (pending_left > 0) {
+            pending_left--;
+            if (pending_left == 0) {
+                sensor.cur_exposure = isp_producer_exposure_readback_us(pending_et, tline_ns);
+            }
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_GREATER_OR_EQUAL_UINT32(aligned_min, metadata.exposure);
+            saw_aligned_write = true;
+            pending_et = metadata.exposure;
+            pending_left = et_delay;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (sensor.cur_exposure == stale_read) {
+            frames_at_stale++;
+            TEST_ASSERT_FALSE(metadata.flags & IPA_METADATA_FLAGS_FPS);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(aligned_read, sensor.cur_exposure);
+            TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(saw_aligned_write);
+    TEST_ASSERT_GREATER_THAN(1, frames_at_stale);
+    TEST_ASSERT_TRUE(up_seen);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * ISP producer init for a fractional-µs line (SC2336 1080p RAW8 tline 26666 ns):
+ * REG_TO_US(step)=26 and sensor.tline_ns must both be filled — calloc leaves
+ * tline_ns at 0 if the companion only stores the private sensor_tline_ns.
+ * Write path: round(us*1000/tline); readback: line*tline/1000.
+ * App floor must be the sensor-step value 8320 (not 8333): 8333 ceils to 8346
+ * then to the next 60 Hz AF point 16666, so 8319 would never test the 8320 line.
+ */
+static uint32_t isp_producer_exposure_readback_us(uint32_t us, uint32_t tline_ns)
+{
+    uint32_t line;
+
+    TEST_ASSERT_GREATER_THAN(0, tline_ns);
+    line = (uint32_t)((us * 1000ULL + tline_ns / 2ULL) / tline_ns);
+    return (uint32_t)((line * (uint64_t)tline_ns) / 1000ULL);
+}
+
+static void agc_part_sc2336_fractional_line_ss_setup(esp_ipa_config_t *cfg,
+        esp_ipa_agc_config_t *agc, esp_ipa_sensor_t *sensor, uint32_t tline_ns)
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    const uint32_t full_max = 16666;
+    const uint32_t max_fps = 30;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(cfg, base, sizeof(*cfg));
+    memcpy(agc, base->agc, sizeof(*agc));
+    agc->exposure_adjust_delay = 0;
+    agc->exposure_frame_delay = 0;
+    agc->gain_frame_delay = 0;
+    agc->inc_gain_ratio = 0.32f;
+    agc->dec_gain_ratio = 0.42f;
+    agc->luma_low = 99;
+    agc->luma_high = 101;
+    agc->luma_target = 100;
+    agc->luma_low_threshold = 0;
+    agc->luma_low_regions = 0;
+    agc->luma_high_threshold = 255;
+    agc->luma_high_regions = 0;
+    agc->luma_pwl_enable = false;
+    agc->meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc->anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc->ac_freq = 60;
+    agc->gain_only = false;
+    agc->max_gain = 0;
+    agc->slow_shutter.enable = true;
+    agc->slow_shutter.low_fps = 15;
+    agc->slow_shutter.gain_enter = 4.0f;
+    agc->slow_shutter.gain_exit = 2.0f;
+    agc->slow_shutter.debounce_frames = 2;
+    cfg->agc = agc;
+
+    /* Mirror esp_video_isp_pipeline: step_exposure = REG_TO_US(1) = tline/1000. */
+    sensor->min_exposure = tline_ns / 1000U;
+    sensor->step_exposure = tline_ns / 1000U;
+    sensor->tline_ns = tline_ns;
+    sensor->max_exposure = full_max;
+    sensor->cur_exposure = full_max;
+    sensor->full_max_exposure = full_max;
+    sensor->min_gain = 1.0f;
+    sensor->max_gain = 16.0f;
+    sensor->cur_gain = 1.0f;
+    sensor->max_fps = max_fps;
+    sensor->cur_fps = max_fps;
+}
+
+TEST_CASE("AGC PART exit tolerates SC2336 8320 to 8319 readback with tline_ns", "[IPA][AGC]")
+{
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t tline_ns = 26666;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 15;
+    const uint32_t max_fps = 30;
+    /* Line-step floor under the 60 Hz AF point 8333 — does not ceil to 16666. */
+    uint32_t app_min = 8320;
+    const uint32_t write_us = 8320;
+    const uint32_t read_us = isp_producer_exposure_readback_us(write_us, tline_ns);
+    bool up_seen = false;
+    int up_frame = -1;
+
+    TEST_ASSERT_EQUAL_UINT32(8319, read_us);
+    agc_part_sc2336_fractional_line_ss_setup(&cfg, &agc, &sensor, tline_ns);
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MIN_EXPOSURE, &app_min));
+
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = sensor.full_max_exposure;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = isp_producer_exposure_readback_us(metadata.exposure, tline_ns);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+        sensor.cur_exposure = isp_producer_exposure_readback_us(metadata.exposure, tline_ns);
+    }
+
+    /* Stable luma; geq meets gain_exit. ISP write 8320 → read 8319. */
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = read_us;
+    sensor.cur_gain = 1.0f;
+
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = isp_producer_exposure_readback_us(metadata.exposure, tline_ns);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+            up_seen = true;
+            up_frame = f;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+    /* debounce_frames=2 → FPS on the second satisfied frame (0-based index 1). */
+    TEST_ASSERT_EQUAL_INT(1, up_frame);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+static uint32_t isp_integer_line_readback_us(uint32_t us, uint32_t step_us)
+{
+    uint32_t line;
+
+    TEST_ASSERT_GREATER_THAN(0, step_us);
+    line = (us + step_us / 2U) / step_us;
+    return line * step_us;
+}
+
+static void agc_full_60hz_line_ss_setup(esp_ipa_config_t *cfg, esp_ipa_agc_config_t *agc,
+                                        esp_ipa_sensor_t *sensor, uint32_t step_us,
+                                        uint32_t full_max)
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    const uint32_t max_fps = 30;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(cfg, base, sizeof(*cfg));
+    memcpy(agc, base->agc, sizeof(*agc));
+    agc->exposure_adjust_delay = 0;
+    agc->exposure_frame_delay = 0;
+    agc->gain_frame_delay = 0;
+    agc->inc_gain_ratio = 0.32f;
+    agc->dec_gain_ratio = 0.42f;
+    agc->luma_low = 99;
+    agc->luma_high = 101;
+    agc->luma_target = 100;
+    agc->luma_low_threshold = 0;
+    agc->luma_low_regions = 0;
+    agc->luma_high_threshold = 255;
+    agc->luma_high_regions = 0;
+    agc->luma_pwl_enable = false;
+    agc->meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc->anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_FULL;
+    agc->ac_freq = 60;
+    agc->gain_only = false;
+    agc->max_gain = 0;
+    agc->slow_shutter.enable = true;
+    agc->slow_shutter.low_fps = 20;
+    agc->slow_shutter.gain_enter = 4.0f;
+    agc->slow_shutter.gain_exit = 2.0f;
+    agc->slow_shutter.debounce_frames = 2;
+    cfg->agc = agc;
+
+    sensor->min_exposure = step_us;
+    sensor->step_exposure = step_us;
+    sensor->max_exposure = full_max;
+    sensor->cur_exposure = full_max;
+    sensor->full_max_exposure = full_max;
+    sensor->min_gain = 1.0f;
+    sensor->max_gain = 16.0f;
+    sensor->cur_gain = 1.0f;
+    sensor->max_fps = max_fps;
+    sensor->cur_fps = max_fps;
+}
+
+/*
+ * FULL/60 Hz, exact 26 µs line, tline_ns left 0: AF max 8333 writes to line 321
+ * and reads 8346. Nearest integer-step mapping keeps both on line 321 so
+ * gain_exit can request 30 FPS on the second satisfied frame.
+ */
+TEST_CASE("AGC FULL exit tolerates 8333 to 8346 readback with integer 26 us step", "[IPA][AGC]")
+{
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t step_us = 26;
+    const uint32_t full_max = 15002;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    const uint32_t max_fps = 30;
+    const uint32_t write_us = 8333;
+    const uint32_t read_us = isp_integer_line_readback_us(write_us, step_us);
+    bool up_seen = false;
+    int up_frame = -1;
+
+    TEST_ASSERT_EQUAL_UINT32(8346, read_us);
+    agc_full_60hz_line_ss_setup(&cfg, &agc, &sensor, step_us, full_max);
+    sensor.tline_ns = 0;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = sensor.full_max_exposure;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = isp_integer_line_readback_us(metadata.exposure, step_us);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+        sensor.cur_exposure = isp_integer_line_readback_us(metadata.exposure, step_us);
+    }
+
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = read_us;
+    sensor.cur_gain = 1.0f;
+
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = isp_integer_line_readback_us(metadata.exposure, step_us);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(max_fps, metadata.fps);
+            up_seen = true;
+            up_frame = f;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+    TEST_ASSERT_EQUAL_INT(1, up_frame);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * Fractional tline 26666 ns with tline_ns left 0: FULL 8333 writes to physical
+ * line 312 and reads 8319. Nearest integer step 26 splits 321 vs 320, so
+ * gain_exit must not request 30 FPS. The producer must fill tline_ns.
+ */
+TEST_CASE("AGC FULL exit stays down when fractional tline_ns left unset", "[IPA][AGC]")
+{
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t tline_ns = 26666;
+    const uint32_t step_us = 26;
+    const uint32_t full_max = 15002;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    const uint32_t write_us = 8333;
+    const uint32_t read_us = isp_producer_exposure_readback_us(write_us, tline_ns);
+    bool up_seen = false;
+
+    TEST_ASSERT_EQUAL_UINT32(8319, read_us);
+    agc_full_60hz_line_ss_setup(&cfg, &agc, &sensor, step_us, full_max);
+    sensor.tline_ns = 0;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    sensor.cur_gain = 4.0f;
+    sensor.cur_exposure = sensor.full_max_exposure;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+    bool down_seen = false;
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = isp_producer_exposure_readback_us(metadata.exposure, tline_ns);
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = low_max;
+            down_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(down_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+        sensor.cur_exposure = isp_producer_exposure_readback_us(metadata.exposure, tline_ns);
+    }
+
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+    sensor.cur_exposure = read_us;
+    sensor.cur_gain = 1.0f;
+
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            sensor.cur_exposure = isp_producer_exposure_readback_us(metadata.exposure, tline_ns);
+        } else {
+            sensor.cur_exposure = read_us;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_FALSE(up_seen);
+    TEST_ASSERT_EQUAL_UINT32(read_us, sensor.cur_exposure);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * PART with slow_shutter off: when gain is exhausted the line-step fallback
+ * must still use sensor∩app headroom above the AF grid (30000 → 33000 µs).
+ */
+TEST_CASE("AGC PART line-step fallback uses sensor max above AF grid", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t sensor_max = 33000;
+    const uint32_t grid_max = 30000;
+    bool et_seen = false;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 1.0f;
+    agc.dec_gain_ratio = 1.0f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 16.0f;
+    agc.slow_shutter.enable = false;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = sensor_max;
+    sensor.full_max_exposure = sensor_max;
+    sensor.cur_exposure = grid_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 16.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = 30;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 40;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    for (int f = 0; f < 8; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_GREATER_THAN_UINT32(grid_max, metadata.exposure);
+            TEST_ASSERT_LESS_OR_EQUAL_UINT32(sensor_max, metadata.exposure);
+            sensor.cur_exposure = metadata.exposure;
+            et_seen = true;
+            break;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+    }
+    TEST_ASSERT_TRUE(et_seen);
+    TEST_ASSERT_EQUAL_UINT32(sensor_max, sensor.cur_exposure);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * S_MAX that sits less than one sensor line below cur_exposure (SC2336-like
+ * 22 µs step: 1399 → 1386) must still publish ET; line-step dedup alone would
+ * drop the clamp and leave exposure above the new window.
+ */
+TEST_CASE("AGC S_MAX sub-line clamp still publishes exposure", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    uint32_t new_max = 1386;
+    uint32_t read_max = 0;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_NONE;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = false;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 22;
+    sensor.step_exposure = 22;
+    sensor.max_exposure = 30000;
+    sensor.full_max_exposure = 30000;
+    sensor.cur_exposure = 1399;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = 30;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_S_MAX_EXPOSURE, &new_max));
+    TEST_ESP_OK(esp_ipa_pipeline_ioctl(handle, ESP_IPA_AGC_G_MAX_EXPOSURE, &read_max));
+    TEST_ASSERT_EQUAL_UINT32(new_max, read_max);
+    TEST_ASSERT_TRUE(sensor.cur_exposure > read_max);
+    TEST_ASSERT_TRUE((sensor.cur_exposure - new_max) < sensor.step_exposure);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ET, metadata.flags & IPA_METADATA_FLAGS_ET);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(new_max, metadata.exposure);
+    TEST_ASSERT_EQUAL_UINT32(new_max, metadata.exposure);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * Rebuilding AGC via set_config while the sensor is already at low FPS must
+ * keep the low tier, so a later gain_exit can still request full FPS.
+ */
+TEST_CASE("AGC set_config at low FPS can still exit", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t low_fps = 20;
+    bool up_seen = false;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = low_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = low_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    /* Same module and low_fps; only the luma target changes. */
+    agc.luma_target = 110;
+    agc.luma_low = 109;
+    agc.luma_high = 111;
+    memset(&metadata, 0, sizeof(metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_set_config(handle, &cfg, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 110;
+    }
+    for (int f = 0; f < 6; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_LESS_OR_EQUAL_UINT32(full_max, metadata.exposure);
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(sensor.max_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = full_max;
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * set_config may change low_fps (20 → 15) while hardware is still at 20.
+ * Tier must stay LOW so low gain can still request full FPS (not stick on FULL).
+ */
+TEST_CASE("AGC set_config low_fps change keeps exit from orphaned rate", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    esp_ipa_state_t *snap = NULL;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t old_low_fps = 20;
+    const uint32_t new_low_fps = 15;
+    bool up_seen = false;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_PART;
+    agc.ac_freq = 50;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = old_low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = 24;
+    sensor.step_exposure = 24;
+    sensor.max_exposure = low_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 1.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = old_low_fps;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    snap = calloc(1, sizeof(*snap));
+    TEST_ASSERT_NOT_NULL(snap);
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+    TEST_ASSERT_EQUAL_UINT8(1, snap->agc.slow_shutter_low);
+
+    /* Hardware still at 20; config low_fps becomes 15. */
+    agc.slow_shutter.low_fps = new_low_fps;
+    memset(&metadata, 0, sizeof(metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_set_config(handle, &cfg, &sensor, &metadata));
+    TEST_ESP_OK(esp_ipa_pipeline_get_state(handle, &sensor, snap));
+    TEST_ASSERT_EQUAL_UINT8(1, snap->agc.slow_shutter_low);
+    TEST_ASSERT_EQUAL_UINT32(old_low_fps, sensor.cur_fps);
+
+    for (int f = 0; f < 6; f++) {
+        metadata.flags = 0;
+        TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+        if (metadata.flags & IPA_METADATA_FLAGS_ET) {
+            TEST_ASSERT_LESS_OR_EQUAL_UINT32(full_max, metadata.exposure);
+            sensor.cur_exposure = metadata.exposure;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_GN) {
+            sensor.cur_gain = metadata.gain;
+        }
+        if (metadata.flags & IPA_METADATA_FLAGS_FPS) {
+            TEST_ASSERT_EQUAL_UINT32(sensor.max_fps, metadata.fps);
+            sensor.cur_fps = metadata.fps;
+            sensor.max_exposure = full_max;
+            up_seen = true;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(up_seen);
+
+    free(snap);
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
+/*
+ * anti_flicker=none with slow_shutter must still ramp exposure by the sensor
+ * line step after a FPS down-shift, not jump from full_max toward low_max.
+ */
+TEST_CASE("AGC slow shutter NONE ramps by sensor line step", "[IPA][AGC]")
+{
+    const esp_ipa_config_t *base = esp_ipa_pipeline_get_config(IPA_TARGET_NAME);
+    static esp_ipa_config_t cfg;
+    static esp_ipa_agc_config_t agc;
+    esp_ipa_pipeline_handle_t handle = NULL;
+    esp_ipa_metadata_t metadata = {0};
+    esp_ipa_stats_t stats = {0};
+    esp_ipa_sensor_t sensor = s_esp_ipa_sensor;
+    const uint32_t full_max = 30000;
+    const uint32_t low_max = 50000;
+    const uint32_t line_step = 1000;
+    const uint32_t low_fps = 20;
+
+    TEST_ASSERT_NOT_NULL(base);
+    TEST_ASSERT_NOT_NULL(base->agc);
+
+    memcpy(&cfg, base, sizeof(cfg));
+    memcpy(&agc, base->agc, sizeof(agc));
+    agc.exposure_adjust_delay = 0;
+    agc.exposure_frame_delay = 0;
+    agc.gain_frame_delay = 0;
+    agc.inc_gain_ratio = 0.32f;
+    agc.dec_gain_ratio = 0.42f;
+    agc.luma_low = 99;
+    agc.luma_high = 101;
+    agc.luma_target = 100;
+    agc.luma_low_threshold = 0;
+    agc.luma_low_regions = 0;
+    agc.luma_high_threshold = 255;
+    agc.luma_high_regions = 0;
+    agc.luma_pwl_enable = false;
+    agc.meter_mode = ESP_IPA_AGC_METER_AVERAGE;
+    agc.anti_flicker_mode = ESP_IPA_AGC_ANTI_FLICKER_NONE;
+    agc.ac_freq = 0;
+    agc.gain_only = false;
+    agc.max_gain = 0;
+    agc.slow_shutter.enable = true;
+    agc.slow_shutter.low_fps = low_fps;
+    agc.slow_shutter.gain_enter = 4.0f;
+    agc.slow_shutter.gain_exit = 2.0f;
+    agc.slow_shutter.debounce_frames = 2;
+    cfg.agc = &agc;
+
+    sensor.min_exposure = line_step;
+    sensor.step_exposure = line_step;
+    sensor.max_exposure = full_max;
+    sensor.cur_exposure = full_max;
+    sensor.full_max_exposure = full_max;
+    sensor.min_gain = 1.0f;
+    sensor.max_gain = 16.0f;
+    sensor.cur_gain = 4.0f;
+    sensor.max_fps = 30;
+    sensor.cur_fps = 30;
+
+    stats.flags = IPA_STATS_FLAGS_AE;
+    for (int j = 0; j < ISP_AE_REGIONS; j++) {
+        stats.ae_stats[j].luminance = 100;
+    }
+
+    TEST_ESP_OK(esp_ipa_pipeline_create(&cfg, &handle));
+    TEST_ESP_OK(esp_ipa_pipeline_init(handle, &sensor, &metadata));
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(0, metadata.flags & IPA_METADATA_FLAGS_FPS);
+
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_FPS, metadata.flags & IPA_METADATA_FLAGS_FPS);
+    TEST_ASSERT_EQUAL_UINT32(low_fps, metadata.fps);
+
+    sensor.max_exposure = low_max;
+    sensor.cur_fps = low_fps;
+    metadata.flags = 0;
+    TEST_ESP_OK(esp_ipa_pipeline_process(handle, &stats, &sensor, &metadata));
+    TEST_ASSERT_EQUAL_HEX32(IPA_METADATA_FLAGS_ET, metadata.flags & IPA_METADATA_FLAGS_ET);
+    /* One sensor line only — not a jump toward low_max (e.g. 45 ms). */
+    TEST_ASSERT_EQUAL_UINT32(full_max + line_step, metadata.exposure);
+
+    TEST_ESP_OK(esp_ipa_pipeline_destroy(handle));
+}
+
 TEST_CASE("Auto sensor target control test", "[IPA]")
 {
     esp_ipa_pipeline_handle_t handle = NULL;
@@ -6030,6 +8428,12 @@ TEST_CASE("pipeline state get and set", "[IPA][STATE]")
     TEST_ASSERT_EQUAL_HEX32(0, restored.flags & IPA_METADATA_FLAGS_LSC);
     TEST_ASSERT_FALSE(restored.lsc.enable);
     TEST_ASSERT_NULL(restored.lsc.gain_r);
+    TEST_ASSERT_EQUAL_UINT32(123, restored.exposure);
+
+    /* Pre-slow-shutter AGC layout (no full_max_exposure) used version 3. */
+    state->version = 3;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_VERSION,
+                      esp_ipa_pipeline_set_state(handle, state, &s_esp_ipa_sensor, &restored));
     TEST_ASSERT_EQUAL_UINT32(123, restored.exposure);
 
     state->version = ESP_IPA_STATE_VERSION;

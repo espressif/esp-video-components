@@ -16,8 +16,11 @@ extern "C" {
 
 /**
  * @brief Schema version stored in esp_ipa_state_t::version.
+ *
+ * Bumped when AGC gained slow_shutter_low / full_max_exposure so older
+ * same-size blobs cannot pass CRC and shift later modules (e.g. ATC).
  */
-#define ESP_IPA_STATE_VERSION 3
+#define ESP_IPA_STATE_VERSION 4
 
 /** @brief AWB reference records kept in esp_ipa_awb_ref_scan_state_t::rec. */
 #define ESP_IPA_AWB_REF_MAX     64
@@ -60,6 +63,8 @@ typedef struct {
     float prev_gain;                /*!< Previous sensor gain */
     float prev_total_gain;          /*!< Previous total gain */
     uint8_t enable;                 /*!< AGC enable */
+    uint8_t slow_shutter_low;       /*!< 1: in low-FPS tier; 0: full-rate tier */
+    uint32_t full_max_exposure;     /*!< Cached full-rate max exposure (us) */
 } esp_ipa_agc_state_t;
 
 /**
