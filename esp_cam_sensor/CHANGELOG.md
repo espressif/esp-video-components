@@ -6,6 +6,7 @@
 - Updated SC2336/SC2337P `ESP_CAM_SENSOR_FPS` (`set_fps` / `get_fps` / `query_para_desc`) to compute the sustainable minimum FPS from `VTS_MAX`, prefer `tline_ns` with 64-bit timing math, serialize VTS/exposure operations under `exposure_mutex`, safely resync or clamp exposure across partial/failed VTS or shutter writes, and return `ESP_ERR_INVALID_STATE` when timing or format is unknown
 - Fixed SC2336/SC2337P `ESP_CAM_SENSOR_GROUP_EXP_GAIN` not to write gain or bitwise-OR `esp_err_t` after `set_exp_val` failure
 - Updated the default SC2336 IPA configuration for ESP32-P4 ECO5 (`sc2336_default_p4_eco5.json`) to enable `slow_shutter`
+- Fixed the bright-light gamma curve in the default SC2336 IPA configuration for ESP32-P4 ECO5 (`sc2336_default_p4_eco5.json`), whose x-coordinate steps were not all powers of two and were rejected by the ISP gamma driver
 - Added optional `CONFIG_CAMERA_SC2336_TEST_HOOKS` (default `n`) to inject mixed/unknown VTS, shutter readback, and SCCB timing faults in unit tests
 - Fixed OV5647 ISP timing (`hts`/`vts`) to match the sensor register tables (`0x380c`–`0x380f`) for each MIPI format
 - Added MAT130A 1280x960@30fps DVP YUV422 (UYVY) Flash firmware profile as a mutually exclusive choice with 1280x720@25fps (default), so enum/set_format only expose the selected module profile.
